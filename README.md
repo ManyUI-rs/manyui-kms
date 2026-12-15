@@ -10,6 +10,13 @@ The first dependency is the Rust `drm` crate 0.15.0. It wraps Linux DRM
 ioctls and contains unsafe code internally; `manyui-kms` itself forbids unsafe
 code. The caller retains responsibility for seat permissions and lifecycle.
 
+`manyui-kms-core` has no dependencies and defines `ConnectorDiscovery` and
+platform-independent snapshot types. `manyui-kms::Card` implements the port;
+its existing DRM-native `connectors()` API remains available. Snapshot IDs
+are scoped observations, not stable device identities or mode-setting
+tokens. Discovery fails as a whole on errors. This first port says nothing
+about seat, presentation, input or rendering, which need separate contracts.
+
 It is **not an Installer renderer**. Required work includes session and VT
 ownership, mode/CRTC selection, buffers and completed presentation, resize
 and hotplug invalidation, input and exact XKB with dead/Compose detection,

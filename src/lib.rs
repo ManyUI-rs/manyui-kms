@@ -9,6 +9,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 
 use drm::control::{connector, Device as ControlDevice, Mode};
+use manyui_kms_core::{Connection, ConnectorDiscovery, ConnectorSummary, ModeSummary};
 
 /// A DRM card owned by the caller's platform session.
 ///
@@ -64,6 +65,37 @@ impl Card {
     }
 }
 
+impl ConnectorDiscovery for Card {
+    type Error = io::Error;
+
+    fn snapshot(&self) -> io::Result<Vec<ConnectorSummary>> {
+        Ok(self
+            .connectors()?
+            .into_iter()
+            .map(|connector| ConnectorSummary {
+                id: connector.handle.into(),
+                connection: match connector.state {
+                    connector::State::Connected => Connection::Connected,
+                    connector::State::Disconnected => Connection::Disconnected,
+                    connector::State::Unknown => Connection::Unknown,
+                },
+                modes: connector
+                    .modes
+                    .iter()
+                    .map(|mode| {
+                        let (width, height) = mode.size();
+                        ModeSummary {
+                            width,
+                            height,
+                            refresh_hz: mode.vrefresh(),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +104,6 @@ mod tests {
     fn rejects_a_non_drm_descriptor_without_fabricating_a_snapshot() {
         let card = Card::from_file(File::open("/dev/null").unwrap());
         assert!(card.connectors().is_err());
+        assert!(card.snapshot().is_err());
     }
 }

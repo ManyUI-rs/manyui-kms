@@ -1,0 +1,7 @@
+[package]
+name = "manyui-kms-core"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Platform-independent interfaces for ManyUI display discovery"

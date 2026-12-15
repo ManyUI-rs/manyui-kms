@@ -1,3 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["crates/manyui-kms-core"]
+
 [package]
 name = "manyui-kms"
 version = "0.0.0"
@@ -8,3 +12,4 @@ description = "Experimental explicit-fd DRM/KMS platform for ManyUI"
 
 [dependencies]
 drm = "=0.15.0"
+manyui-kms-core = { path = "crates/manyui-kms-core" }

@@ -102,7 +102,12 @@ name = "manyui-kms"
 version = "0.0.0"
 dependencies = [
  "drm",
+ "manyui-kms-core",
 ]
+
+[[package]]
+name = "manyui-kms-core"
+version = "0.0.0"
 
 [[package]]
 name = "proc-macro2"
