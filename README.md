@@ -17,6 +17,15 @@ are scoped observations, not stable device identities or mode-setting
 tokens. Discovery fails as a whole on errors. This first port says nothing
 about seat, presentation, input or rendering, which need separate contracts.
 
+The core also provides an experimental `presentation::PresentationGate` for
+prepared and acknowledged frame generations. A generation belongs to one
+gate instance, so an event from a replaced gate cannot match a new one. The
+backend must only acknowledge actual presentation, capture the generation at
+event arrival, and invalidate on surface, seat or focus loss. The gate does
+not itself display or clear pixels, authenticate event provenance, track key
+releases, accept secrets, or prove a hardware acknowledgement. Tokens must
+not cross a process restart or fork.
+
 It is **not an Installer renderer**. Required work includes session and VT
 ownership, mode/CRTC selection, buffers and completed presentation, resize
 and hotplug invalidation, input and exact XKB with dead/Compose detection,

@@ -4,6 +4,8 @@
 //! In particular, a discovery snapshot is not a seat or a display lease.
 #![forbid(unsafe_code)]
 
+pub mod presentation;
+
 /// A connector's reported connection state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Connection {
