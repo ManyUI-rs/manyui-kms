@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod presentation;
+pub mod surface;
 
 /// A connector's reported connection state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

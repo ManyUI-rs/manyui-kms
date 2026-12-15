@@ -26,6 +26,11 @@ not itself display or clear pixels, authenticate event provenance, track key
 releases, accept secrets, or prove a hardware acknowledgement. Tokens must
 not cross a process restart or fork.
 
+`manyui_kms_core::surface` is a bounded off-screen buffer for **public**
+logical RGB pixels with checked rectangle drawing. It does not render text,
+measure or present views, or handle hardware byte formats and stride. It is
+not suitable for secrets: its memory and copies are not zeroized.
+
 It is **not an Installer renderer**. Required work includes session and VT
 ownership, mode/CRTC selection, buffers and completed presentation, resize
 and hotplug invalidation, input and exact XKB with dead/Compose detection,
