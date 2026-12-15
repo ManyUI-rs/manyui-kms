@@ -28,8 +28,14 @@ not cross a process restart or fork.
 
 `manyui_kms_core::surface` is a bounded off-screen buffer for **public**
 logical RGB pixels with checked rectangle drawing. It does not render text,
-measure or present views, or handle hardware byte formats and stride. It is
+measure or present views, or negotiate hardware byte formats. It is
 not suitable for secrets: its memory and copies are not zeroized.
+
+For a host that has independently established little-endian XRGB8888,
+`Surface::copy_xrgb8888_le` copies public pixels into a caller-provided byte
+slice with an explicit row pitch. It checks all bounds before writing and
+leaves row padding untouched. It does not negotiate a DRM format, allocate or
+map a framebuffer, prove scanout, or clear private content.
 
 It is **not an Installer renderer**. Required work includes session and VT
 ownership, mode/CRTC selection, buffers and completed presentation, resize

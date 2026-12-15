@@ -25,6 +25,10 @@ pub enum Error {
     TooLarge,
     Allocation,
     OutOfBounds,
+    /// The target pitch cannot hold a complete row.
+    InvalidPitch,
+    /// The target buffer is too small for the declared layout.
+    BufferTooSmall,
 }
 
 /// A public RGB image, never an actual display surface or a private view.
@@ -67,6 +71,37 @@ impl Surface {
     /// the target pixel format and respect its stride.
     pub fn pixels(&self) -> &[u32] {
         &self.pixels
+    }
+
+    /// Copy public pixels into an explicitly little-endian XRGB8888 buffer.
+    ///
+    /// Bytes for each pixel are blue, green, red, zero. Row padding and any
+    /// bytes after the final pixel are left untouched. All bounds are checked
+    /// before writing, so a refused layout leaves `destination` unchanged.
+    /// The caller must establish the actual framebuffer format and byte order;
+    /// this function neither maps a device nor presents pixels.
+    pub fn copy_xrgb8888_le(&self, destination: &mut [u8], pitch: usize) -> Result<(), Error> {
+        let width = usize::try_from(self.width).map_err(|_| Error::TooLarge)?;
+        let height = usize::try_from(self.height).map_err(|_| Error::TooLarge)?;
+        let row_bytes = width.checked_mul(4).ok_or(Error::TooLarge)?;
+        if pitch < row_bytes {
+            return Err(Error::InvalidPitch);
+        }
+        let required = (height - 1)
+            .checked_mul(pitch)
+            .and_then(|offset| offset.checked_add(row_bytes))
+            .ok_or(Error::TooLarge)?;
+        if destination.len() < required {
+            return Err(Error::BufferTooSmall);
+        }
+        for row in 0..height {
+            let source = &self.pixels[row * width..(row + 1) * width];
+            let output = &mut destination[row * pitch..row * pitch + row_bytes];
+            for (pixel, target) in source.iter().zip(output.chunks_exact_mut(4)) {
+                target.copy_from_slice(&pixel.to_le_bytes());
+            }
+        }
+        Ok(())
     }
 
     /// Fill a rectangle only when all of it lies within the surface. Invalid
@@ -142,5 +177,25 @@ mod tests {
             Surface::new(4, 3, 11, Color::rgb(0, 0, 0)),
             Err(Error::TooLarge)
         ));
+    }
+
+    #[test]
+    fn exports_little_endian_pixels_without_touching_padding() {
+        let mut surface = Surface::new(2, 2, 4, Color::rgb(0x12, 0x34, 0x56)).unwrap();
+        surface.fill_rect(1, 1, 1, 1, Color::rgb(0xa1, 0xb2, 0xc3)).unwrap();
+        let mut output = [0xee; 20];
+        surface.copy_xrgb8888_le(&mut output, 12).unwrap();
+        assert_eq!(output, [0x56, 0x34, 0x12, 0, 0x56, 0x34, 0x12, 0,
+            0xee, 0xee, 0xee, 0xee, 0x56, 0x34, 0x12, 0, 0xc3, 0xb2, 0xa1, 0]);
+    }
+
+    #[test]
+    fn refuses_bad_pitch_short_buffer_and_overflow_without_writing() {
+        let surface = Surface::new(2, 2, 4, Color::rgb(1, 2, 3)).unwrap();
+        let mut output = [0xee; 20];
+        assert_eq!(surface.copy_xrgb8888_le(&mut output, 7), Err(Error::InvalidPitch));
+        assert_eq!(surface.copy_xrgb8888_le(&mut output[..19], 12), Err(Error::BufferTooSmall));
+        assert_eq!(surface.copy_xrgb8888_le(&mut output, usize::MAX), Err(Error::TooLarge));
+        assert_eq!(output, [0xee; 20]);
     }
 }
