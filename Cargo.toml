@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/manyui-kms-core"]
+members = ["crates/manyui-kms-core", "crates/manyui-kms-platform"]
 
 [package]
 name = "manyui-kms"

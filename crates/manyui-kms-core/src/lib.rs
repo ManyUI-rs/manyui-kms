@@ -4,6 +4,7 @@
 //! In particular, a discovery snapshot is not a seat or a display lease.
 #![forbid(unsafe_code)]
 
+pub mod input;
 pub mod presentation;
 pub mod surface;
 

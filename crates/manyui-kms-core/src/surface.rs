@@ -97,8 +97,8 @@ impl Surface {
         for row in 0..height {
             let source = &self.pixels[row * width..(row + 1) * width];
             let output = &mut destination[row * pitch..row * pitch + row_bytes];
-            for (pixel, target) in source.iter().zip(output.chunks_exact_mut(4)) {
-                target.copy_from_slice(&pixel.to_le_bytes());
+            for (pixel, target) in source.iter().zip(output.as_chunks_mut::<4>().0) {
+                *target = pixel.to_le_bytes();
             }
         }
         Ok(())
@@ -182,20 +182,36 @@ mod tests {
     #[test]
     fn exports_little_endian_pixels_without_touching_padding() {
         let mut surface = Surface::new(2, 2, 4, Color::rgb(0x12, 0x34, 0x56)).unwrap();
-        surface.fill_rect(1, 1, 1, 1, Color::rgb(0xa1, 0xb2, 0xc3)).unwrap();
+        surface
+            .fill_rect(1, 1, 1, 1, Color::rgb(0xa1, 0xb2, 0xc3))
+            .unwrap();
         let mut output = [0xee; 20];
         surface.copy_xrgb8888_le(&mut output, 12).unwrap();
-        assert_eq!(output, [0x56, 0x34, 0x12, 0, 0x56, 0x34, 0x12, 0,
-            0xee, 0xee, 0xee, 0xee, 0x56, 0x34, 0x12, 0, 0xc3, 0xb2, 0xa1, 0]);
+        assert_eq!(
+            output,
+            [
+                0x56, 0x34, 0x12, 0, 0x56, 0x34, 0x12, 0, 0xee, 0xee, 0xee, 0xee, 0x56, 0x34, 0x12,
+                0, 0xc3, 0xb2, 0xa1, 0
+            ]
+        );
     }
 
     #[test]
     fn refuses_bad_pitch_short_buffer_and_overflow_without_writing() {
         let surface = Surface::new(2, 2, 4, Color::rgb(1, 2, 3)).unwrap();
         let mut output = [0xee; 20];
-        assert_eq!(surface.copy_xrgb8888_le(&mut output, 7), Err(Error::InvalidPitch));
-        assert_eq!(surface.copy_xrgb8888_le(&mut output[..19], 12), Err(Error::BufferTooSmall));
-        assert_eq!(surface.copy_xrgb8888_le(&mut output, usize::MAX), Err(Error::TooLarge));
+        assert_eq!(
+            surface.copy_xrgb8888_le(&mut output, 7),
+            Err(Error::InvalidPitch)
+        );
+        assert_eq!(
+            surface.copy_xrgb8888_le(&mut output[..19], 12),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(
+            surface.copy_xrgb8888_le(&mut output, usize::MAX),
+            Err(Error::TooLarge)
+        );
         assert_eq!(output, [0xee; 20]);
     }
 }
