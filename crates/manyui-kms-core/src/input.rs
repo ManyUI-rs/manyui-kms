@@ -176,16 +176,35 @@ const fn decode(word: u64) -> State {
     }
 }
 
-/// Why a generation ended.
+/// Why a generation ended (§3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LossReason {
     /// The person switched to another console.
     SwitchedAway,
-    /// A keyboard could not be grabbed, or was revoked or removed.
+    /// A keyboard could not be grabbed, or was removed.
     Keyboard,
-    /// A step failed or ended uncertain; see the accompanying report.
+    /// Access was taken away: a keyboard revoked (`EVIOCREVOKE`), DRM
+    /// master or the seat lost.
+    Revoked,
+    /// A step failed; see the accompanying [`Event::Error`].
     Error,
+    /// A step ended with an unknown outcome; see the accompanying
+    /// [`Event::Error`]. The context is invalid: no reacquisition.
+    Uncertain,
     /// The platform is closing.
+    Exit,
+}
+
+/// The console-owner sequence a report belongs to (§4 to §7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// §4.
+    Acquisition,
+    /// §5.
+    Loss,
+    /// §6.
+    Return,
+    /// §7.
     Exit,
 }
 
@@ -294,7 +313,11 @@ pub enum Event {
     /// A step failed or ended uncertain. Input stays closed; nothing not
     /// confirmed is claimed.
     Error {
+        /// The sequence that failed.
+        stage: Stage,
+        /// Every step of that sequence and its outcome.
         steps: Vec<StepReport>,
+        /// Each restoration attempted and its outcome.
         restorations: Vec<StepReport>,
     },
     /// One decoded key. The host admits it with `InputWord::admits`.
@@ -369,6 +392,24 @@ mod tests {
         // A late end of g leaves g+1 untouched.
         assert_eq!(word.end_send(g), SendEnd::InFlightAtLoss);
         assert!(word.admits(next));
+    }
+
+    #[test]
+    fn a_failed_send_after_a_racing_loss_leaves_its_generation_closed() {
+        let word = InputWord::new();
+        let g = word.open_next().unwrap();
+        assert!(word.begin_send(g));
+        assert_eq!(word.close(), Some(g));
+        word.fail_send(g);
+        assert_eq!(
+            word.state(),
+            State::Closed {
+                generation: g,
+                sending: false
+            }
+        );
+        let next = word.open_next().unwrap();
+        assert!(next > g);
     }
 
     #[test]

@@ -20,5 +20,5 @@ pub mod keyboard;
 mod sys;
 
 pub use manyui_kms_core::input::{
-    Event, Generation, InputWord, Key, LossReason, Outcome, SendEnd, State, Step, StepReport,
+    Event, Generation, InputWord, Key, LossReason, Outcome, SendEnd, Stage, State, Step, StepReport,
 };
