@@ -91,6 +91,16 @@ pub struct Decoder {
     state: xkb::State,
 }
 
+// SAFETY: libxkbcommon objects are not thread-safe because their reference
+// counts are not atomic, not because they are tied to a thread. A Decoder owns
+// its keymap and state, and every reference between them (the state's keymap,
+// the keymap's context) stays inside it; no clone ever leaves it. Moving the
+// whole Decoder to another thread (the console owner's) therefore moves every
+// reference together, and nothing touches them from two threads. Decoder is
+// still not Sync.
+#[allow(unsafe_code)]
+unsafe impl Send for Decoder {}
+
 impl Decoder {
     /// Compiles the keymap of exactly `tuple`. The environment's
     /// `XKB_DEFAULT_*` names are ignored; an empty layout or a keymap that
@@ -561,6 +571,13 @@ impl KeyboardSet for Keyboards {
 #[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use super::*;
+
+    /// The console owner's thread takes the keyboards (`spawn` needs Send).
+    #[test]
+    fn the_keyboards_can_move_to_the_owner_thread() {
+        fn movable<T: Send>() {}
+        movable::<Keyboards>();
+    }
 
     const KEY_Q: u16 = 16;
     const KEY_E: u16 = 18;
