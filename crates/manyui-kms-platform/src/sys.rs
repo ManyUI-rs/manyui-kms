@@ -11,6 +11,9 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::Mutex;
+
+use rustix::termios::{LocalModes, OptionalActions, QueueSelector, Termios};
 
 use crate::console::{ConsoleOps, VtMode};
 
@@ -71,6 +74,8 @@ struct VtStat {
 pub struct Tty {
     file: File,
     number: u16,
+    /// The termios found at the first [`ConsoleOps::quiet_input`].
+    saved: Mutex<Option<Termios>>,
 }
 
 impl Tty {
@@ -96,7 +101,11 @@ impl Tty {
         }
         let number = u16::try_from(minor)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "console number"))?;
-        Ok(Self { file, number })
+        Ok(Self {
+            file,
+            number,
+            saved: Mutex::new(None),
+        })
     }
 
     /// An ioctl whose argument is an integer, not a pointer.
@@ -205,6 +214,30 @@ impl ConsoleOps for Tty {
 
     fn number(&self) -> u16 {
         self.number
+    }
+
+    fn quiet_input(&self) -> io::Result<()> {
+        let mut saved = self.saved.lock().unwrap_or_else(|p| p.into_inner());
+        let current = rustix::termios::tcgetattr(&self.file)?;
+        let original = saved.get_or_insert_with(|| current.clone()).clone();
+        let mut quiet = original;
+        quiet.local_modes &=
+            !(LocalModes::ECHO | LocalModes::ECHONL | LocalModes::ICANON | LocalModes::ISIG);
+        rustix::termios::tcsetattr(&self.file, OptionalActions::Now, &quiet)?;
+        Ok(())
+    }
+
+    fn flush_input(&self) -> io::Result<()> {
+        rustix::termios::tcflush(&self.file, QueueSelector::IFlush)?;
+        Ok(())
+    }
+
+    fn restore_input(&self) -> io::Result<()> {
+        let saved = self.saved.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(original) = saved.as_ref() {
+            rustix::termios::tcsetattr(&self.file, OptionalActions::Now, original)?;
+        }
+        Ok(())
     }
 }
 

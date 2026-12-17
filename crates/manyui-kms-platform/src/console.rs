@@ -3,26 +3,67 @@
 //! One thread owns the console: it alone opens and closes generations of
 //! the [`InputWord`], applies and restores the console modes in order,
 //! grabs and releases keyboards, drops and regains DRM master, and sends
-//! [`Event`]s to the host through a bounded channel.
+//! [`Event`]s to the host.
 //!
 //! The seams below let the order of steps, their outcomes and every
 //! injected failure be tested with doubles; the real implementations are
 //! [`Tty`](crate::sys::Tty), [`Keyboards`](crate::keyboard::Keyboards) and
-//! the display's master handle.
+//! the display's [`Master`](crate::display::Master).
 //!
 //! [`Owner`] is the synchronous step engine; [`spawn`] runs it on its own
 //! thread, woken by the console's release and acquire signals (`SIGUSR1`,
 //! `SIGUSR2` through `VT_PROCESS`), by keyboards and by [`OwnerHandle`].
 //!
-//! Each step is classified as in §4: a setter is confirmed by reading the
-//! mode back. A setter that succeeds and reads back the target is
-//! *applied*; one that fails and reads back the saved mode had *no
-//! effect*; anything else is *unknown*. Unknown invalidates the context:
-//! no guessed rollback, no reacquisition, and the console is left to the
-//! NixOS recovery at exit.
+//! # Channels
+//!
+//! Control events (`Acquired`, `Lost`, `Error`, `Redraw`) go on an
+//! unbounded channel and are never dropped; a closed control channel means
+//! the host is gone: input closes, the console is restored as at exit and
+//! the thread ends. Keys go on a bounded channel; a full or closed key
+//! channel drops the key, never blocking the owner.
+//!
+//! # Handshake
+//!
+//! After a loss, the next generation opens only once the host has
+//! acknowledged the closed one ([`InputWord::acknowledge_loss`], after its
+//! `Session` confirmed the erasing) and any send of it is resolved. The
+//! owner retries on a short tick and on [`OwnerHandle::wake`].
+//!
+//! # Outcomes
+//!
+//! Each step is classified as in §4. Only an error the kernel proves had no
+//! effect counts as *no effect*: `EBUSY`, `EINVAL`, `EACCES` or `EPERM`
+//! (to be qualified on the pinned kernel), and for a mode setter only when
+//! reading the mode back shows the saved value. A setter that succeeds and
+//! reads back the target is *applied*; anything else is *unknown*.
+//!
+//! An unknown outcome makes the owner [`Phase::Invalid`] and sets
+//! [`OwnerHandle::failed`]: no guessed rollback, no `VT_RELDISP` for the
+//! loss under way, no reacquisition. **The host must then exit promptly**:
+//! process exit releases the grabs and DRM master, the NixOS integration
+//! (`TTYReset=` and its recovery) restores the console, and the kernel
+//! completes a pending switch. As a bridge while the host exits, a release
+//! signal arriving once the owner is already invalid is acknowledged, so
+//! that the person can reach the text interface.
+//!
+//! # One owner, and failures of the thread
+//!
+//! One owner per process: a second [`spawn`] fails with `AlreadyExists`
+//! before registering any signal. The owner is freed only once its thread
+//! has restored the console's switching mode; otherwise never, which keeps
+//! a second owner out (fail closed).
+//!
+//! If the thread panics, a guard closes the input word, sets
+//! [`OwnerHandle::failed`] and drops the channels; nothing more is sent.
+//! The signal handlers stay installed while `VT_PROCESS` may still be set,
+//! because the default action of `SIGUSR1`/`SIGUSR2` would kill the process
+//! in the middle of its recovery. The host must exit promptly; the NixOS
+//! recovery owns the rest. With `panic = "abort"` the process ends at once
+//! and the same recovery applies.
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::Arc;
@@ -35,9 +76,10 @@ use manyui_kms_core::input::{
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::pipe::PipeFlags;
 
+use crate::keyboard::XkbTuple;
 use crate::sys::{KD_GRAPHICS, K_OFF, VT_ACKACQ, VT_PROCESS};
 
-/// The console ioctls the owner needs, on its own virtual console.
+/// The console operations the owner needs, on its own virtual console.
 pub trait ConsoleOps {
     /// `VT_GETMODE`: the console's switching mode.
     fn vt_mode(&self) -> io::Result<VtMode>;
@@ -59,6 +101,14 @@ pub trait ConsoleOps {
     fn activate(&self, console: u16) -> io::Result<()>;
     /// This console's number (1 for tty1).
     fn number(&self) -> u16;
+    /// Saves the console's termios the first time, then clears `ECHO`,
+    /// `ECHONL`, `ICANON` and `ISIG`, so that keys reaching the console
+    /// while it is in text mode are neither echoed nor turned into signals.
+    fn quiet_input(&self) -> io::Result<()>;
+    /// `TCIFLUSH`: drops what waits in the console's input queue.
+    fn flush_input(&self) -> io::Result<()>;
+    /// Restores the termios saved by [`ConsoleOps::quiet_input`].
+    fn restore_input(&self) -> io::Result<()>;
 }
 
 /// `struct vt_mode` as the owner uses it.
@@ -76,25 +126,39 @@ pub struct VtMode {
     pub frsig: i16,
 }
 
+/// Why [`KeyboardSet::grab_all`] failed, and how far it went.
+#[derive(Debug)]
+pub struct GrabFailure {
+    /// The error.
+    pub error: io::Error,
+    /// Keyboards grabbed before the failure, still held.
+    pub grabbed: usize,
+    /// Whether the error came from `EVIOCGRAB` itself, rather than from
+    /// enumerating or opening devices.
+    pub at_grab: bool,
+}
+
 /// The keyboards the owner grabs and reads.
 pub trait KeyboardSet {
-    /// Opens and grabs every keyboard. Any failure closes input: what was
-    /// grabbed is released by the owner through [`KeyboardSet::release_all`].
-    fn grab_all(&mut self) -> io::Result<()>;
+    /// Opens and grabs every keyboard, then discards whatever each had
+    /// queued: no event read before the generation opens becomes a key.
+    /// An incomplete enumeration is a failure.
+    fn grab_all(&mut self) -> Result<(), GrabFailure>;
     /// Releases every grab by closing the devices.
     fn release_all(&mut self) -> Outcome;
     /// Descriptors to poll: devices and the hotplug watch.
     fn fds(&self) -> Vec<BorrowedFd<'_>>;
-    /// Reads what is ready. A keyboard plugged in is grabbed before any of
-    /// its events is decoded. A keyboard that fails, cannot be grabbed or
-    /// disappears ends the generation: `Err(LossReason::Keyboard)`.
+    /// Reads what is ready. A keyboard plugged in is grabbed and drained
+    /// before any of its events is decoded. A keyboard that fails, cannot
+    /// be grabbed or disappears, dropped events and a lost hotplug watch
+    /// end the generation: `Err(LossReason::Keyboard)`.
     fn drain(&mut self, emit: &mut dyn FnMut(Key)) -> Result<(), LossReason>;
-    /// Forgets modifier, dead-key and composition state.
+    /// Forgets modifier and dead-key state.
     fn reset(&mut self);
     /// Decodes from now on with exactly `tuple` (the engine's mapping,
     /// I18N-003). On failure the previous decoding is kept and the error
-    /// returned: the host then reports the layout as not applied.
-    fn set_layout(&mut self, tuple: &crate::keyboard::XkbTuple) -> io::Result<()> {
+    /// returned.
+    fn set_layout(&mut self, tuple: &XkbTuple) -> io::Result<()> {
         let _ = tuple;
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
@@ -102,8 +166,7 @@ pub trait KeyboardSet {
 
 /// DRM master, dropped while the console is away.
 pub trait MasterOps: Send {
-    /// `DRM_IOCTL_SET_MASTER`. A failure is taken to have had no effect
-    /// (to be qualified on the pinned kernel).
+    /// `DRM_IOCTL_SET_MASTER`.
     fn acquire(&self) -> io::Result<()>;
     /// `DRM_IOCTL_DROP_MASTER`. A failure is an unknown outcome: there is
     /// no read-back of master.
@@ -114,10 +177,17 @@ pub trait MasterOps: Send {
 /// release: `ACK_TRIES` readings of `VT_GETSTATE`, `ACK_PAUSE` apart.
 const ACK_TRIES: u32 = 20;
 const ACK_PAUSE: Duration = Duration::from_millis(5);
-/// While a generation waits for the host's send to resolve.
+/// While a generation waits for the host's acknowledgement or send.
 const OPEN_RETRY: Duration = Duration::from_millis(50);
-/// While input is lost but this console is still in front.
-const REACQUIRE_RETRY: Duration = Duration::from_secs(1);
+/// While input is lost to a keyboard failure, this console in front.
+const RETAKE_RETRY: Duration = Duration::from_secs(1);
+
+/// Errors the kernel returns before applying anything, for the steps that
+/// use this rule (to be qualified on the pinned kernel).
+const NO_EFFECT_ERRNOS: [i32; 4] = [libc::EBUSY, libc::EINVAL, libc::EACCES, libc::EPERM];
+
+/// One owner per process; see the module documentation.
+static OWNER_TAKEN: AtomicBool = AtomicBool::new(false);
 
 /// Where the owner stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,11 +195,12 @@ pub enum Phase {
     /// Nothing applied, no `VT_PROCESS`.
     Idle,
     /// Every acquisition step applied; a generation is open or waits for
-    /// the host's send to resolve.
+    /// the host's acknowledgement or send.
     Held,
     /// `VT_PROCESS` stays; the other modes are restored; input is closed.
     Away,
-    /// An outcome was unknown: input stays closed for good.
+    /// An outcome was unknown: input stays closed for good, and the host
+    /// must exit.
     Invalid,
     /// Exit ran.
     Exited,
@@ -138,6 +209,7 @@ pub enum Phase {
 /// What acquisition changed, to be restored.
 #[derive(Clone, Copy, Debug, Default)]
 struct Saved {
+    termios: bool,
     vt: Option<VtMode>,
     display: Option<i32>,
     keyboard: Option<i32>,
@@ -151,46 +223,57 @@ pub struct Owner<C: ConsoleOps, K: KeyboardSet, M: MasterOps> {
     keyboards: K,
     master: M,
     word: Arc<InputWord>,
-    events: SyncSender<Event>,
-    loss_pending: Arc<AtomicBool>,
+    control: Sender<Event>,
+    keys: SyncSender<Event>,
+    failed: Arc<AtomicBool>,
     saved: Saved,
     phase: Phase,
-    /// Acquisition is done but `open_next` was refused: the host's send of
-    /// the previous generation is unresolved.
+    /// Input is held but the next generation waits for the host.
     open_pending: bool,
-    /// Input was lost while this console stayed in front.
-    reacquire_due: bool,
+    /// Input was lost to a keyboard failure while this console stayed in
+    /// front: it is taken again on a timer.
+    retake_due: bool,
+    /// The last failed retake's report, to send an error only on change.
+    last_retake: Option<(Vec<StepReport>, Vec<StepReport>)>,
+    retaking: bool,
+    host_gone: bool,
     dropped_keys: u64,
 }
 
 impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
-    /// An owner that has applied nothing yet.
+    /// An owner that has applied nothing yet. Control events go to
+    /// `control`, keys to `keys`.
     pub fn new(
         console: C,
         keyboards: K,
         master: M,
         word: Arc<InputWord>,
-        events: SyncSender<Event>,
+        control: Sender<Event>,
+        keys: SyncSender<Event>,
     ) -> Self {
         Self {
             console,
             keyboards,
             master,
             word,
-            events,
-            loss_pending: Arc::new(AtomicBool::new(false)),
+            control,
+            keys,
+            failed: Arc::new(AtomicBool::new(false)),
             saved: Saved::default(),
             phase: Phase::Idle,
             open_pending: false,
-            reacquire_due: false,
+            retake_due: false,
+            last_retake: None,
+            retaking: false,
+            host_gone: false,
             dropped_keys: 0,
         }
     }
 
-    /// Set when a `Lost` event could not be queued (full or closed
-    /// channel). The word was closed before; the host reads and clears it.
-    pub fn loss_pending_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.loss_pending)
+    /// Set once the owner is invalid (or its thread failed): the host must
+    /// exit.
+    pub fn failed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.failed)
     }
 
     /// Where the owner stands.
@@ -198,24 +281,35 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
         self.phase
     }
 
-    /// Keys dropped because the channel was full.
+    /// Keys dropped because the key channel was full or closed.
     pub const fn dropped_keys(&self) -> u64 {
         self.dropped_keys
+    }
+
+    /// Whether the control channel was found closed.
+    pub const fn host_gone(&self) -> bool {
+        self.host_gone
     }
 
     /// How soon [`Owner::tick`] has work, if at all.
     pub const fn tick_interval(&self) -> Option<Duration> {
         if self.open_pending {
             Some(OPEN_RETRY)
-        } else if self.reacquire_due {
-            Some(REACQUIRE_RETRY)
+        } else if self.retake_due {
+            Some(RETAKE_RETRY)
         } else {
             None
         }
     }
 
-    /// §4: first acquisition, `VT_PROCESS` included. The signals must be
-    /// registered before (see [`spawn`]).
+    /// Whether `VT_PROCESS` is still set by this owner (the signal
+    /// handlers must then stay).
+    pub const fn holds_vt_mode(&self) -> bool {
+        self.saved.vt.is_some()
+    }
+
+    /// §4: first acquisition, termios and `VT_PROCESS` included. The
+    /// signals must be registered before (see [`spawn`]).
     pub fn acquire(&mut self) {
         if self.phase == Phase::Idle {
             self.take(Stage::Acquisition, Vec::new());
@@ -226,13 +320,20 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
     pub fn on_release(&mut self) {
         match self.phase {
             Phase::Held => self.lose(LossReason::SwitchedAway, true),
-            // Nothing is held: the console is given away at once. Even an
-            // invalid context acknowledges, so the person can reach the
-            // text interface; giving the console away changes nothing of
-            // what the owner holds.
-            Phase::Away | Phase::Invalid => {
-                let outcome = self.acknowledge_release();
-                self.reacquire_due = self.phase == Phase::Away && outcome == Outcome::NoEffect;
+            Phase::Away => {
+                let ack = self.acknowledge_release();
+                if ack != Outcome::Applied {
+                    self.invalidate(
+                        Stage::Loss,
+                        vec![report(Step::Acknowledge, ack)],
+                        Vec::new(),
+                    );
+                }
+            }
+            // A bridge while the host exits: let the person reach the text
+            // interface. The outcome changes nothing any more.
+            Phase::Invalid => {
+                let _ = self.acknowledge_release();
             }
             Phase::Idle | Phase::Exited => {}
         }
@@ -240,30 +341,19 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
 
     /// The console was switched back to this one (`acqsig`): §6.
     pub fn on_acquire(&mut self) {
-        if !matches!(self.phase, Phase::Away | Phase::Invalid | Phase::Held) {
+        if self.phase != Phase::Away {
             return;
         }
         let ack = match self.console.release_display(VT_ACKACQ) {
             Ok(()) if self.is_front() => Outcome::Applied,
-            // The switch happened before the signal: being in front, the
-            // owner may go on even though the acknowledgement was refused.
-            Err(_) if self.is_front() => Outcome::NoEffect,
             _ => Outcome::Unknown,
         };
         let steps = vec![report(Step::Acknowledge, ack)];
-        if self.phase != Phase::Away {
-            return;
+        if ack != Outcome::Applied {
+            return self.invalidate(Stage::Return, steps, Vec::new());
         }
-        if ack == Outcome::Unknown {
-            self.phase = Phase::Invalid;
-            self.send(Event::Error {
-                stage: Stage::Return,
-                steps,
-                restorations: Vec::new(),
-            });
-            return;
-        }
-        self.reacquire_due = false;
+        self.retake_due = false;
+        self.last_retake = None;
         self.take(Stage::Return, steps);
     }
 
@@ -281,22 +371,42 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
         self.console.activate(console)
     }
 
-    /// Decodes with exactly `tuple` from now on; see
-    /// [`KeyboardSet::set_layout`].
-    pub fn set_layout(&mut self, tuple: &crate::keyboard::XkbTuple) -> io::Result<()> {
-        self.keyboards.set_layout(tuple)
+    /// Decodes with exactly `tuple` from now on.
+    ///
+    /// While input is held, the generation closes first (`Lost` with
+    /// [`LossReason::Layout`]): keys decoded with the old layout are void.
+    /// The decoder is then swapped, and a new generation opens only after
+    /// the host's acknowledgement. When the tuple does not compile, an
+    /// `Error` follows the `Lost`, the old layout stays, input reopens with
+    /// it after the acknowledgement, and the error is returned.
+    pub fn set_layout(&mut self, tuple: &XkbTuple) -> io::Result<()> {
+        if self.phase != Phase::Held {
+            return self.keyboards.set_layout(tuple);
+        }
+        self.close_input(LossReason::Layout);
+        let result = self.keyboards.set_layout(tuple);
+        self.keyboards.reset();
+        if result.is_err() {
+            self.send(Event::Error {
+                stage: Stage::Layout,
+                steps: vec![report(Step::Layout, Outcome::NoEffect)],
+                restorations: Vec::new(),
+            });
+        }
+        self.try_open();
+        result
     }
 
     /// Reads ready keyboards and sends each key tagged with the generation
     /// open at that instant. Keys read while no generation is open are
-    /// dropped. A full channel drops the key and never blocks the owner.
+    /// dropped. A full or closed key channel drops the key.
     pub fn read_keys(&mut self) {
         let word = &self.word;
-        let events = &self.events;
+        let keys = &self.keys;
         let mut dropped = 0;
         let result = self.keyboards.drain(&mut |key| {
             if let State::Open(generation) = word.state() {
-                if events.try_send(Event::Key { generation, key }).is_err() {
+                if keys.try_send(Event::Key { generation, key }).is_err() {
                     dropped += 1;
                 }
             }
@@ -309,24 +419,24 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
         }
     }
 
-    /// Opens the generation that waited for the host's send to resolve, or
-    /// takes input again after a loss that left this console in front.
+    /// Opens the generation that waited for the host, or takes input again
+    /// after a keyboard failure that left this console in front.
     pub fn tick(&mut self) {
         if self.phase == Phase::Held && self.open_pending {
-            if let Some(generation) = self.word.open_next() {
-                self.open_pending = false;
-                self.send(Event::Acquired(generation));
-            }
+            self.try_open();
         }
-        if self.phase == Phase::Away && self.reacquire_due && self.is_front() {
-            self.reacquire_due = false;
+        if self.phase == Phase::Away && self.retake_due && self.is_front() {
+            self.retaking = true;
             self.take(Stage::Return, Vec::new());
+            self.retaking = false;
         }
     }
 
-    /// §7: closes input and restores, in reverse order, what is still
-    /// applied, `VT_SETMODE` last. With an invalid context nothing is
-    /// restored: the console is left to the NixOS recovery.
+    /// §7: closes input, drops the console's pending input and restores,
+    /// in reverse order, what is still applied: grabs, keyboard mode,
+    /// master, display mode, `VT_SETMODE`, then termios. With an invalid
+    /// context nothing is touched: the console is left to the NixOS
+    /// recovery.
     pub fn exit(&mut self) -> Vec<StepReport> {
         if self.phase == Phase::Exited {
             return Vec::new();
@@ -335,27 +445,37 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
         let restorations = if self.phase == Phase::Invalid {
             Vec::new()
         } else {
-            self.restore(true)
+            let flush = match self.console.flush_input() {
+                Ok(()) => Outcome::Applied,
+                Err(_) => Outcome::Unknown,
+            };
+            let mut done = vec![report(Step::InputFlush, flush)];
+            done.extend(self.restore(true));
+            done
         };
         self.phase = Phase::Exited;
         restorations
     }
 
-    /// Whether `VT_PROCESS` is still set by this owner (the signal
-    /// handlers must then stay).
-    pub const fn holds_vt_mode(&self) -> bool {
-        self.saved.vt.is_some()
-    }
-
-    /// The acquisition steps of §4 (§6 without `VT_SETMODE`).
+    /// The acquisition steps of §4; a return (§6) skips the termios and
+    /// `VT_SETMODE` steps, which stay during an absence, and flushes the
+    /// console's input instead.
     fn take(&mut self, stage: Stage, mut steps: Vec<StepReport>) {
         if stage == Stage::Acquisition {
-            let saved = match self.console.vt_mode() {
-                Ok(mode) => mode,
-                Err(_) => {
-                    steps.push(report(Step::VtProcess, Outcome::NoEffect));
-                    return self.failed(stage, steps, Outcome::NoEffect, false);
-                }
+            let outcome = match self.console.quiet_input() {
+                Ok(()) => Outcome::Applied,
+                Err(error) if proven_no_effect(&error) => Outcome::NoEffect,
+                Err(_) => Outcome::Unknown,
+            };
+            steps.push(report(Step::Termios, outcome));
+            if outcome != Outcome::Applied {
+                return self.failed(stage, steps, outcome, false);
+            }
+            self.saved.termios = true;
+
+            let Ok(saved) = self.console.vt_mode() else {
+                steps.push(report(Step::VtProcess, Outcome::NoEffect));
+                return self.failed(stage, steps, Outcome::NoEffect, false);
             };
             let target = VtMode {
                 mode: VT_PROCESS,
@@ -376,6 +496,15 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
                 return self.failed(stage, steps, outcome, false);
             }
             self.saved.vt = Some(saved);
+        } else {
+            let outcome = match self.console.flush_input() {
+                Ok(()) => Outcome::Applied,
+                Err(_) => Outcome::Unknown,
+            };
+            steps.push(report(Step::InputFlush, outcome));
+            if outcome != Outcome::Applied {
+                return self.failed(stage, steps, outcome, false);
+            }
         }
 
         let Ok(display) = self.console.display_mode() else {
@@ -397,7 +526,8 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
 
         let outcome = match self.master.acquire() {
             Ok(()) => Outcome::Applied,
-            Err(_) => Outcome::NoEffect,
+            Err(error) if proven_no_effect(&error) => Outcome::NoEffect,
+            Err(_) => Outcome::Unknown,
         };
         steps.push(report(Step::DrmMaster, outcome));
         if outcome != Outcome::Applied {
@@ -422,11 +552,27 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
         }
         self.saved.keyboard = Some(keyboard);
 
-        // Whatever was grabbed before a failure is released by restore.
-        self.saved.grabbed = true;
         let outcome = match self.keyboards.grab_all() {
-            Ok(()) => Outcome::Applied,
-            Err(_) => Outcome::NoEffect,
+            Ok(()) => {
+                self.saved.grabbed = true;
+                Outcome::Applied
+            }
+            // Nothing grabbed: an enumeration or open failure, or a first
+            // EVIOCGRAB refused with an error proving no effect.
+            Err(failure)
+                if failure.grabbed == 0
+                    && (!failure.at_grab || proven_no_effect(&failure.error)) =>
+            {
+                // Closes the hotplug watch; nothing is held.
+                let _ = self.keyboards.release_all();
+                Outcome::NoEffect
+            }
+            // Some keyboards were grabbed: no effect only if releasing them
+            // all is confirmed.
+            Err(_) => match self.keyboards.release_all() {
+                Outcome::Applied => Outcome::NoEffect,
+                _ => Outcome::Unknown,
+            },
         };
         steps.push(report(Step::Grab, outcome));
         if outcome != Outcome::Applied {
@@ -442,42 +588,59 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
         steps.push(report(Step::ActiveCheck, Outcome::Applied));
 
         self.phase = Phase::Held;
+        self.retake_due = false;
+        self.last_retake = None;
         self.keyboards.reset();
+        self.try_open();
+        if stage == Stage::Return {
+            self.send(Event::Redraw);
+        }
+    }
+
+    /// Opens the next generation if the host allows it (acknowledged loss,
+    /// resolved send); otherwise waits for a tick or a wake.
+    fn try_open(&mut self) {
         match self.word.open_next() {
             Some(generation) => {
                 self.open_pending = false;
                 self.send(Event::Acquired(generation));
             }
-            // A send of the previous generation is unresolved: open once
-            // it is (tick or wake).
             None => self.open_pending = true,
-        }
-        if stage == Stage::Return {
-            self.send(Event::Redraw);
         }
     }
 
     /// A step failed or ended unknown during `stage`.
     fn failed(&mut self, stage: Stage, steps: Vec<StepReport>, outcome: Outcome, wait: bool) {
         if outcome == Outcome::Unknown {
-            self.phase = Phase::Invalid;
-            self.send(Event::Error {
+            return self.invalidate(stage, steps, Vec::new());
+        }
+        // `VT_PROCESS` and termios stay when waiting for the console, and
+        // always on a return: it is how the owner learns of the next one.
+        let keep = wait || stage != Stage::Acquisition;
+        let restorations = self.restore(!keep);
+        if restorations.iter().any(|r| r.outcome != Outcome::Applied) {
+            return self.invalidate(stage, steps, restorations);
+        }
+        self.phase = if self.saved.vt.is_some() {
+            Phase::Away
+        } else {
+            Phase::Idle
+        };
+        if self.retaking {
+            // Retaken again on the next tick; reported only when the
+            // outcome changes.
+            self.retake_due = true;
+            let reports = (steps, restorations);
+            if self.last_retake.as_ref() == Some(&reports) {
+                return;
+            }
+            self.last_retake = Some(reports.clone());
+            let (steps, restorations) = reports;
+            return self.send(Event::Error {
                 stage,
                 steps,
-                restorations: Vec::new(),
+                restorations,
             });
-            return;
-        }
-        // `VT_PROCESS` stays when waiting for the console, and always on a
-        // return: it is how the owner learns of the next one.
-        let keep_vt = wait || stage != Stage::Acquisition;
-        let restorations = self.restore(!keep_vt);
-        if restorations.iter().any(|r| r.outcome != Outcome::Applied) {
-            self.phase = Phase::Invalid;
-        } else if self.saved.vt.is_some() {
-            self.phase = Phase::Away;
-        } else {
-            self.phase = Phase::Idle;
         }
         self.send(Event::Error {
             stage,
@@ -486,46 +649,65 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
         });
     }
 
+    /// An unknown outcome: input stays closed for good and the host must
+    /// exit. Nothing more is applied or restored.
+    fn invalidate(&mut self, stage: Stage, steps: Vec<StepReport>, restorations: Vec<StepReport>) {
+        self.word.close();
+        self.phase = Phase::Invalid;
+        self.open_pending = false;
+        self.retake_due = false;
+        self.failed.store(true, Ordering::SeqCst);
+        self.send(Event::Error {
+            stage,
+            steps,
+            restorations,
+        });
+    }
+
     /// §5: input closes first, then grabs, keyboard mode, master and display
-    /// mode are restored, then a switch is acknowledged.
+    /// mode are restored, then a switch is acknowledged. A restoration that
+    /// is not confirmed invalidates the owner, and the switch is then not
+    /// acknowledged.
     fn lose(&mut self, reason: LossReason, switch: bool) {
         self.close_input(reason);
         let mut restorations = self.restore(false);
-        let restored = restorations.iter().all(|r| r.outcome == Outcome::Applied);
-        let mut ack = Outcome::NotAttempted;
-        if switch {
-            ack = self.acknowledge_release();
-            restorations.push(report(Step::Acknowledge, ack));
-        }
-        if !restored || ack == Outcome::Unknown {
-            self.phase = Phase::Invalid;
-            self.send(Event::Error {
-                stage: Stage::Loss,
-                steps: vec![report(Step::Release, Outcome::Applied)],
+        if restorations.iter().any(|r| r.outcome != Outcome::Applied) {
+            return self.invalidate(
+                Stage::Loss,
+                vec![report(Step::Release, Outcome::Applied)],
                 restorations,
-            });
-            return;
+            );
+        }
+        if switch {
+            let ack = self.acknowledge_release();
+            if ack != Outcome::Applied {
+                restorations.push(report(Step::Acknowledge, ack));
+                return self.invalidate(
+                    Stage::Loss,
+                    vec![report(Step::Release, Outcome::Applied)],
+                    restorations,
+                );
+            }
         }
         self.phase = Phase::Away;
-        // Still in front: a keyboard loss, or a release the kernel refused.
-        self.reacquire_due = !switch || ack == Outcome::NoEffect;
+        // Only a keyboard failure is retaken on a timer; a switch waits for
+        // the acquire signal, a revocation for that or the host's exit.
+        self.retake_due = reason == LossReason::Keyboard;
+        self.last_retake = None;
     }
 
     /// Closes the word, then reports the loss of the generation it closed.
     fn close_input(&mut self, reason: LossReason) {
         self.open_pending = false;
         if let Some(generation) = self.word.close() {
-            let lost = Event::Lost { generation, reason };
-            if self.events.try_send(lost).is_err() {
-                self.loss_pending.store(true, Ordering::SeqCst);
-            }
+            self.send(Event::Lost { generation, reason });
         }
         self.keyboards.reset();
     }
 
     /// Restores, in reverse order of acquisition, what is applied. Every
     /// restoration is attempted and reported, independently.
-    fn restore(&mut self, include_vt: bool) -> Vec<StepReport> {
+    fn restore(&mut self, all: bool) -> Vec<StepReport> {
         let mut done = Vec::new();
         if self.saved.grabbed {
             self.saved.grabbed = false;
@@ -559,7 +741,7 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
             );
             done.push(report(Step::DisplayMode, outcome));
         }
-        if include_vt {
+        if all {
             if let Some(saved) = self.saved.vt {
                 let console = &self.console;
                 let current = console.vt_mode().unwrap_or(saved);
@@ -574,31 +756,37 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
                 }
                 done.push(report(Step::VtProcess, outcome));
             }
+            if self.saved.termios {
+                self.saved.termios = false;
+                let outcome = match self.console.restore_input() {
+                    Ok(()) => Outcome::Applied,
+                    Err(_) => Outcome::Unknown,
+                };
+                done.push(report(Step::Termios, outcome));
+            }
         }
         done
     }
 
     /// `VT_RELDISP` 1, confirmed by another console in front within a
-    /// bounded time.
+    /// bounded time. A refused acknowledgement is unknown: the kernel's
+    /// switch state is not read back.
     fn acknowledge_release(&self) -> Outcome {
         let own = self.console.number();
-        match self.console.release_display(1) {
-            Ok(()) => {
-                for attempt in 0..ACK_TRIES {
-                    match self.console.active() {
-                        Ok(active) if active != own => return Outcome::Applied,
-                        Ok(_) => {}
-                        Err(_) => return Outcome::Unknown,
-                    }
-                    if attempt + 1 < ACK_TRIES {
-                        thread::sleep(ACK_PAUSE);
-                    }
-                }
-                Outcome::Unknown
-            }
-            Err(_) if self.is_front() => Outcome::NoEffect,
-            Err(_) => Outcome::Unknown,
+        if self.console.release_display(1).is_err() {
+            return Outcome::Unknown;
         }
+        for attempt in 0..ACK_TRIES {
+            match self.console.active() {
+                Ok(active) if active != own => return Outcome::Applied,
+                Ok(_) => {}
+                Err(_) => return Outcome::Unknown,
+            }
+            if attempt + 1 < ACK_TRIES {
+                thread::sleep(ACK_PAUSE);
+            }
+        }
+        Outcome::Unknown
     }
 
     fn is_front(&self) -> bool {
@@ -607,14 +795,23 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
             .is_ok_and(|active| active == self.console.number())
     }
 
-    fn send(&self, event: Event) {
-        // Acquired, Error and Redraw may be lost on a full channel; the
-        // host can read the word. Lost is flagged in `close_input`.
-        let _ = self.events.try_send(event);
+    /// A control event; a closed control channel means the host is gone.
+    fn send(&mut self, event: Event) {
+        if self.control.send(event).is_err() {
+            self.host_gone = true;
+        }
     }
 }
 
-/// A setter confirmed by reading back (§4).
+/// Whether `error` is one the kernel returns before applying anything.
+fn proven_no_effect(error: &io::Error) -> bool {
+    error
+        .raw_os_error()
+        .is_some_and(|errno| NO_EFFECT_ERRNOS.contains(&errno))
+}
+
+/// A setter confirmed by reading back (§4): no effect only for an error
+/// that proves it and a read-back of the saved value.
 fn checked<T: PartialEq + Copy>(
     saved: T,
     target: T,
@@ -626,10 +823,11 @@ fn checked<T: PartialEq + Copy>(
             Ok(value) if value == target => Outcome::Applied,
             _ => Outcome::Unknown,
         },
-        Err(_) => match get() {
+        Err(error) if proven_no_effect(&error) => match get() {
             Ok(value) if value == saved => Outcome::NoEffect,
             _ => Outcome::Unknown,
         },
+        Err(_) => Outcome::Unknown,
     }
 }
 
@@ -645,7 +843,7 @@ const fn signal(number: libc::c_int) -> i16 {
 /// Commands from the host to the owner thread.
 enum Command {
     HandOff(u16, Sender<io::Result<()>>),
-    SetLayout(crate::keyboard::XkbTuple, Sender<io::Result<()>>),
+    SetLayout(XkbTuple, Sender<io::Result<()>>),
     Exit(Sender<Vec<StepReport>>),
 }
 
@@ -653,7 +851,7 @@ enum Command {
 pub struct OwnerHandle {
     commands: Sender<Command>,
     wake: OwnedFd,
-    loss_pending: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -667,9 +865,8 @@ impl OwnerHandle {
             .map_err(|_| io::Error::other("console owner gone"))?
     }
 
-    /// Decodes with exactly `tuple` from now on; see
-    /// [`KeyboardSet::set_layout`].
-    pub fn set_layout(&self, tuple: crate::keyboard::XkbTuple) -> io::Result<()> {
+    /// Decodes with exactly `tuple` from now on; see [`Owner::set_layout`].
+    pub fn set_layout(&self, tuple: XkbTuple) -> io::Result<()> {
         let (reply, answer) = mpsc::channel();
         self.command(Command::SetLayout(tuple, reply))?;
         answer
@@ -677,17 +874,18 @@ impl OwnerHandle {
             .map_err(|_| io::Error::other("console owner gone"))?
     }
 
-    /// Wakes the owner at once, for instance after the host resolved a send
-    /// (`InputWord::end_send` or `fail_send`), so a pending generation opens
-    /// without waiting for the next tick.
+    /// Wakes the owner at once, after the host acknowledged a loss
+    /// ([`InputWord::acknowledge_loss`]) or resolved a send
+    /// (`end_send`, `fail_send`), so a pending generation opens without
+    /// waiting for the next tick.
     pub fn wake(&self) {
         let _ = rustix::io::write(&self.wake, &[0]);
     }
 
-    /// Reads and clears the flag set when a `Lost` event could not be
-    /// queued.
-    pub fn take_loss_pending(&self) -> bool {
-        self.loss_pending.swap(false, Ordering::SeqCst)
+    /// Whether the owner is invalid or its thread failed: the host must
+    /// exit promptly (see the module documentation).
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
     }
 
     /// Closes input, restores the console (§7) and ends the thread.
@@ -723,60 +921,104 @@ impl Drop for OwnerHandle {
     }
 }
 
-/// Runs an [`Owner`] on its own thread. The release and acquire signals
-/// are registered before the first acquisition sets `VT_PROCESS`; they stay
-/// registered while `VT_PROCESS` does, since their default action would end
-/// the process.
+/// Runs an [`Owner`] on its own thread; control events go to `control`,
+/// keys to `keys`. The release and acquire signals are registered before
+/// the first acquisition sets `VT_PROCESS`; see the module documentation
+/// for the single owner and the thread's failures.
+///
+/// # Errors
+///
+/// `AlreadyExists` when this process already has an owner; otherwise the
+/// error of creating the pipes, registering the signals or the thread.
 pub fn spawn<C, K, M>(
     console: C,
     keyboards: K,
     master: M,
     word: Arc<InputWord>,
-    events: SyncSender<Event>,
+    control: Sender<Event>,
+    keys: SyncSender<Event>,
 ) -> io::Result<OwnerHandle>
 where
     C: ConsoleOps + Send + 'static,
     K: KeyboardSet + Send + 'static,
     M: MasterOps + 'static,
 {
+    if OWNER_TAKEN
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "this process already owns a console",
+        ));
+    }
+    let free = |error: io::Error| {
+        OWNER_TAKEN.store(false, Ordering::SeqCst);
+        error
+    };
     let flags = PipeFlags::CLOEXEC | PipeFlags::NONBLOCK;
-    let (release_read, release_write) = rustix::pipe::pipe_with(flags)?;
-    let (acquire_read, acquire_write) = rustix::pipe::pipe_with(flags)?;
-    let (wake_read, wake_write) = rustix::pipe::pipe_with(flags)?;
-    let release_id = signal_hook::low_level::pipe::register(libc::SIGUSR1, release_write)?;
+    let (release_read, release_write) =
+        rustix::pipe::pipe_with(flags).map_err(|e| free(e.into()))?;
+    let (acquire_read, acquire_write) =
+        rustix::pipe::pipe_with(flags).map_err(|e| free(e.into()))?;
+    let (wake_read, wake_write) = rustix::pipe::pipe_with(flags).map_err(|e| free(e.into()))?;
+    let release_id =
+        signal_hook::low_level::pipe::register(libc::SIGUSR1, release_write).map_err(free)?;
     let acquire_id = match signal_hook::low_level::pipe::register(libc::SIGUSR2, acquire_write) {
         Ok(id) => id,
         Err(error) => {
             let _ = signal_hook::low_level::unregister(release_id);
-            return Err(error);
+            return Err(free(error));
         }
     };
-    let owner = Owner::new(console, keyboards, master, word, events);
-    let loss_pending = owner.loss_pending_flag();
+    let guard_word = Arc::clone(&word);
+    let owner = Owner::new(console, keyboards, master, word, control, keys);
+    let failed = owner.failed_flag();
+    let guard_failed = Arc::clone(&failed);
     let (commands, received) = mpsc::channel();
-    let thread = thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("manyui-kms-console".to_owned())
         .spawn(move || {
-            let mut owner = owner;
-            owner.acquire();
-            run(
-                &mut owner,
-                &release_read,
-                &acquire_read,
-                &wake_read,
-                &received,
-            );
-            if !owner.holds_vt_mode() {
-                let _ = signal_hook::low_level::unregister(release_id);
-                let _ = signal_hook::low_level::unregister(acquire_id);
+            let body = panic::catch_unwind(AssertUnwindSafe(move || {
+                let mut owner = owner;
+                owner.acquire();
+                run(
+                    &mut owner,
+                    &release_read,
+                    &acquire_read,
+                    &wake_read,
+                    &received,
+                );
+                owner.holds_vt_mode()
+            }));
+            match body {
+                Ok(false) => {
+                    let _ = signal_hook::low_level::unregister(release_id);
+                    let _ = signal_hook::low_level::unregister(acquire_id);
+                    OWNER_TAKEN.store(false, Ordering::SeqCst);
+                }
+                // VT_PROCESS may still be set: handlers and the single
+                // owner stay (fail closed).
+                Ok(true) => {}
+                Err(_) => {
+                    guard_word.close();
+                    guard_failed.store(true, Ordering::SeqCst);
+                }
             }
-        })?;
-    Ok(OwnerHandle {
-        commands,
-        wake: wake_write,
-        loss_pending,
-        thread: Some(thread),
-    })
+        });
+    match spawned {
+        Ok(thread) => Ok(OwnerHandle {
+            commands,
+            wake: wake_write,
+            failed,
+            thread: Some(thread),
+        }),
+        Err(error) => {
+            let _ = signal_hook::low_level::unregister(release_id);
+            let _ = signal_hook::low_level::unregister(acquire_id);
+            Err(free(error))
+        }
+    }
 }
 
 /// The owner thread's loop, until exit.
@@ -788,6 +1030,10 @@ fn run<C: ConsoleOps, K: KeyboardSet, M: MasterOps>(
     commands: &Receiver<Command>,
 ) {
     loop {
+        if owner.host_gone() {
+            owner.exit();
+            return;
+        }
         let timeout = owner.tick_interval().map(|interval| Timespec {
             tv_sec: i64::try_from(interval.as_secs()).unwrap_or(i64::MAX),
             tv_nsec: i64::from(interval.subsec_nanos()),
@@ -867,6 +1113,12 @@ fn run<C: ConsoleOps, K: KeyboardSet, M: MasterOps>(
 fn drain(fd: impl AsFd) {
     let mut buffer = [0_u8; 64];
     while matches!(rustix::io::read(&fd, &mut buffer), Ok(n) if n > 0) {}
+}
+
+/// Lets tests spawn again after one that left the owner taken on purpose.
+#[cfg(test)]
+fn free_owner_for_tests() {
+    OWNER_TAKEN.store(false, Ordering::SeqCst);
 }
 
 #[cfg(test)]
