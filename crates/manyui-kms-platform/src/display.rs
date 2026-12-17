@@ -7,9 +7,13 @@
 //! CRTC synchronously; later frames are page flips whose completion
 //! [`Display::complete`] reads from the card's events.
 //!
-//! [`Display::master`] gives the console owner a [`Master`] handle that
-//! drops DRM master while the console is away and takes it back on return;
-//! the next present then sets the CRTC again.
+//! [`Display::master`] gives the console owner a [`Master`] handle: the
+//! owner takes DRM master in its acquisition, drops it while the console
+//! is away and takes it back on return; the next present then sets the
+//! CRTC again. The display does not take master at open. One lock
+//! serialises master changes with every mapping, mode set, flip and event
+//! read, so master never changes in the middle of one; a flip already
+//! accepted still completes in the kernel and is read as usual.
 //!
 //! Buffer lifetime. Each buffer is in exactly one role: *back* (the host
 //! may map and write it), *in flight* (a page flip to it was accepted and
@@ -37,6 +41,12 @@
 //!   must treat that as a loss of the display;
 //! * legacy mode setting: the primary plane only; overlay or cursor planes
 //!   another client left enabled are not touched;
+//! * a successful `set_crtc` or flip completion is the kernel's report, not
+//!   proof that a person sees the frame; per-driver behaviour is to be
+//!   qualified;
+//! * the safe `map_dumb_buffer` maps through the kernel's dumb-buffer
+//!   mmap; it establishes neither CPU/DMA exclusivity nor cleanup after an
+//!   unknown outcome;
 //! * the buffers are CPU-mapped dumb buffers for public pixels; [`Display::wipe`]
 //!   zeroes them, but no claim is made about copies the driver or the
 //!   scanout hardware may keep;
@@ -52,7 +62,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use drm::buffer::DrmFourcc;
@@ -67,14 +77,24 @@ use crate::console::MasterOps;
 
 /// Bits per pixel of XRGB8888.
 const BPP: u32 = 32;
-/// Colour depth of XRGB8888, as `ADDFB` expects it.
-const DEPTH: u32 = 24;
 /// How long a flip may stay outstanding before the display is quarantined.
 pub const FLIP_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// The card, shared by the display and its master handle.
+/// The card, shared by the display and its master handle. Every operation
+/// on it (mapping, mode set, flip, event read, master set or drop) holds
+/// `lock`, so the console owner never drops master in the middle of one.
 #[derive(Clone)]
-struct Card(Arc<File>);
+struct Card(Arc<File>, Arc<Mutex<()>>);
+
+impl Card {
+    /// Serialises one operation on the card. A poisoned lock still
+    /// serialises: the guard is taken from the poison.
+    fn hold(&self) -> MutexGuard<'_, ()> {
+        self.1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
 
 impl AsFd for Card {
     fn as_fd(&self) -> BorrowedFd<'_> {
@@ -103,6 +123,8 @@ struct Buffer {
 /// The mapping is released when the frame is dropped.
 pub struct Frame<'a> {
     mapping: DumbMapping<'a>,
+    /// Master is not dropped while the frame is mapped.
+    _hold: MutexGuard<'a, ()>,
     /// Bytes from one row to the next, at least `width * 4`.
     pub pitch: usize,
     /// Width in pixels.
@@ -128,12 +150,14 @@ pub struct Master {
 
 impl MasterOps for Master {
     fn acquire(&self) -> io::Result<()> {
+        let _hold = self.card.hold();
         self.card.acquire_master_lock()?;
         self.regained.store(true, SeqCst);
         Ok(())
     }
 
     fn release(&self) -> io::Result<()> {
+        let _hold = self.card.hold();
         self.card.release_master_lock()
     }
 }
@@ -178,8 +202,10 @@ impl Display {
         // returns `WouldBlock` instead of waiting.
         let flags = rustix::fs::fcntl_getfl(&card)?;
         rustix::fs::fcntl_setfl(&card, flags | rustix::fs::OFlags::NONBLOCK)?;
-        let card = Card(Arc::new(card));
-        card.acquire_master_lock()?;
+        // Master is not taken here: the console owner takes it in its
+        // acquisition, after its console is in graphics mode. Reading
+        // resources and allocating dumb buffers need no master.
+        let card = Card(Arc::new(card), Arc::new(Mutex::new(())));
         let resources = card.resource_handles()?;
         // Every connector, with the CRTC it is on now.
         let mut all = Vec::new();
@@ -266,7 +292,12 @@ impl Display {
         let mut dumb =
             self.card
                 .create_dumb_buffer((self.width, self.height), DrmFourcc::Xrgb8888, BPP)?;
-        let framebuffer = match self.card.add_framebuffer(&dumb, DEPTH, BPP) {
+        // ADDFB2 with the buffer's explicit fourcc (XRGB8888), not the
+        // legacy depth and bpp pair.
+        let framebuffer = match self
+            .card
+            .add_planar_framebuffer(&dumb, drm::control::FbCmd2Flags::empty())
+        {
             Ok(framebuffer) => framebuffer,
             Err(error) => {
                 let _ = self.card.destroy_dumb_buffer(dumb);
@@ -316,7 +347,8 @@ impl Display {
             ));
         }
         let (width, height) = (self.width, self.height);
-        let card = self.card.clone();
+        let card = &self.card;
+        let hold = card.hold();
         let dumb = self.buffers[self.back]
             .dumb
             .as_mut()
@@ -325,6 +357,7 @@ impl Display {
         let mapping = card.map_dumb_buffer(dumb)?;
         Ok(Frame {
             mapping,
+            _hold: hold,
             pitch,
             width,
             height,
@@ -353,6 +386,8 @@ impl Display {
         let framebuffer = self.buffers[self.back]
             .framebuffer
             .ok_or_else(|| io::Error::other("buffer released"))?;
+        let card = self.card.clone();
+        let _hold = card.hold();
         if self.regained.load(SeqCst) {
             // A full mode set replaces the scanout at once: the previous
             // front is retired when this returns.
@@ -402,7 +437,9 @@ impl Display {
             self.quarantined = true;
             return Err(io::Error::other("a page flip never completed"));
         }
-        let events = match self.card.receive_events() {
+        let card = self.card.clone();
+        let _hold = card.hold();
+        let events = match card.receive_events() {
             Ok(events) => events,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(error) => return Err(error),
@@ -461,6 +498,7 @@ impl Display {
             ));
         }
         let card = self.card.clone();
+        let _hold = card.hold();
         self.buffers[self.back].zero(&card)
     }
 
@@ -496,6 +534,8 @@ impl Drop for Display {
         if self.settle().is_err() || self.quarantined {
             return;
         }
+        let card = self.card.clone();
+        let _hold = card.hold();
         if self.showing {
             // The previous state, else the CRTC off; only then is none of
             // our buffers scanned out.
@@ -514,7 +554,6 @@ impl Drop for Display {
                 return;
             }
         }
-        let card = self.card.clone();
         for buffer in &mut self.buffers {
             let _ = buffer.zero(&card);
             std::mem::replace(buffer, Buffer::empty()).destroy(&card);
