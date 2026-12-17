@@ -19,6 +19,8 @@
         cargoTestFlags = [ "--workspace" ];
         cargoBuildFlags = [ "--workspace" ];
         doCheck = true;
+        # The keymaps the keyboard tests compile.
+        XKB_CONFIG_ROOT = "${pkgs.xkeyboard_config}/share/X11/xkb";
       };
       cargoCheck =
         name: command: extraInputs:
