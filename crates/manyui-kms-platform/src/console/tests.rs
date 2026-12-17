@@ -77,10 +77,6 @@ impl FakeConsole {
         self.state.lock().unwrap().faults.insert(setter, fault);
     }
 
-    fn clear_faults(&self) {
-        self.state.lock().unwrap().faults.clear();
-    }
-
     fn set_active(&self, console: u16) {
         self.state.lock().unwrap().active = console;
     }
@@ -374,7 +370,10 @@ fn acquired_in(events: &[Event]) -> Option<Generation> {
     })
 }
 
-fn steps(event: &Event) -> (Stage, Vec<(Step, Outcome)>, Vec<(Step, Outcome)>) {
+/// The steps and restorations of an error event, as pairs.
+type Reports = Vec<(Step, Outcome)>;
+
+fn steps(event: &Event) -> (Stage, Reports, Reports) {
     let Event::Error {
         stage,
         steps,
