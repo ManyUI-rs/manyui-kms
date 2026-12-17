@@ -44,9 +44,13 @@ pub trait ConsoleOps {
 pub struct VtMode {
     /// `VT_AUTO` (0) or `VT_PROCESS` (1).
     pub mode: i8,
+    /// Whether writes wait for the console to be active.
     pub waitv: i8,
+    /// Signal sent when a release is requested.
     pub relsig: i16,
+    /// Signal sent when the console is acquired.
     pub acqsig: i16,
+    /// Unused by Linux; kept as read.
     pub frsig: i16,
 }
 
@@ -69,6 +73,8 @@ pub trait KeyboardSet {
 
 /// DRM master, dropped while the console is away.
 pub trait MasterOps: Send {
+    /// Becomes DRM master again.
     fn acquire(&self) -> io::Result<()>;
+    /// Drops DRM master.
     fn release(&self) -> io::Result<()>;
 }

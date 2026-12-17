@@ -1,13 +1,512 @@
 //! Grabbed evdev keyboards decoded with XKB.
 //!
-//! Implements [`KeyboardSet`](crate::console::KeyboardSet).
+//! [`Keyboards`] implements [`KeyboardSet`] for the console owner: every
+//! keyboard under the devices directory is opened read-only
+//! (`O_CLOEXEC`, `O_NONBLOCK`), never duplicated, and grabbed exclusively
+//! (`EVIOCGRAB`) before any of its events is decoded, including a keyboard
+//! plugged in later. [`Decoder`] turns evdev key codes into [`Key`]s with the
+//! exact XKB tuple given, classifying each keysym before any text. It never
+//! composes (ASK-004, `dead-key-refusal/1`): a dead key gives [`Key::Dead`]
+//! and the next key its own plain character, so that the host can refuse
+//! the dead key visibly. A compose table would turn the pair into one
+//! character and defeat that refusal, so none is loaded.
+//!
+//! Residual copies outside this module's control (`kms-input.md` §8): the
+//! kernel's evdev buffers, the `evdev` crate's event buffer (raw codes, not
+//! text), libxkbcommon's state, and the `String` that the `xkbcommon` binding
+//! allocates for `key_get_utf8`. That string is wiped here once read; the binding's own temporaries and
+//! libxkbcommon's internal buffers are not, and are recorded as residual.
+
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs::OpenOptions;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use evdev::raw_stream::RawDevice;
+use evdev::{EventType, KeyCode};
+use inotify::{Inotify, WatchMask};
+use manyui_kms_core::input::{Key, LossReason, Outcome};
+use xkbcommon::xkb::{self, Keysym};
+use zeroize::Zeroize;
+
+use crate::console::KeyboardSet;
 
 /// The exact XKB tuple the engine gives (I18N-003): no fallback.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct XkbTuple {
+    /// Rules, such as `evdev`.
     pub rules: String,
+    /// Model, such as `pc105`.
     pub model: String,
+    /// Layout, such as `fr`; must not be empty.
     pub layout: String,
+    /// Variant, possibly empty.
     pub variant: String,
+    /// Options, possibly empty.
     pub options: String,
+}
+
+/// Offset between evdev key codes and XKB key codes.
+const EVDEV_OFFSET: u32 = 8;
+/// `SYN_DROPPED`: the kernel dropped events; key state is unknown.
+const SYN_DROPPED: u16 = 3;
+
+/// Turns evdev key events into [`Key`]s with one XKB keymap.
+pub struct Decoder {
+    keymap: xkb::Keymap,
+    state: xkb::State,
+}
+
+impl Decoder {
+    /// Compiles the keymap of exactly `tuple`. The environment's
+    /// `XKB_DEFAULT_*` names are ignored; an empty layout or a keymap that
+    /// does not compile is an error, never replaced by a default.
+    /// No compose table is loaded.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when the layout is empty or the keymap does not
+    /// compile.
+    pub fn new(tuple: &XkbTuple) -> io::Result<Self> {
+        if tuple.layout.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an XKB layout is required",
+            ));
+        }
+        let context = xkb::Context::new(xkb::CONTEXT_NO_ENVIRONMENT_NAMES);
+        let options = (!tuple.options.is_empty()).then(|| tuple.options.clone());
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            tuple.rules.as_str(),
+            tuple.model.as_str(),
+            tuple.layout.as_str(),
+            tuple.variant.as_str(),
+            options,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the XKB tuple does not compile",
+            )
+        })?;
+        let state = xkb::State::new(&keymap);
+        Ok(Self { keymap, state })
+    }
+
+    /// Forgets modifiers and latches.
+    pub fn reset(&mut self) {
+        self.state = xkb::State::new(&self.keymap);
+    }
+
+    /// One evdev key event: `value` 0 is a release, 1 a press, 2 a repeat.
+    ///
+    /// A release only updates the modifiers. A press or repeat is classified
+    /// by its keysym before any text: modifiers give nothing, console
+    /// switches, Ctrl with a letter and named keys come next, a dead key
+    /// gives [`Key::Dead`], and only then is text produced, one printable
+    /// character at most. Nothing is composed.
+    pub fn decode(&mut self, code: u16, value: i32) -> Option<Key> {
+        let keycode = xkb::Keycode::new(u32::from(code) + EVDEV_OFFSET);
+        match value {
+            0 => {
+                self.state.update_key(keycode, xkb::KeyDirection::Up);
+                return None;
+            }
+            1 => {}
+            2 => return self.press(keycode),
+            _ => return None,
+        }
+        // The keysym is read before the press changes the modifiers, as
+        // libxkbcommon recommends.
+        let key = self.press(keycode);
+        self.state.update_key(keycode, xkb::KeyDirection::Down);
+        key
+    }
+
+    fn active(&self, name: &str) -> bool {
+        self.state
+            .mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE)
+    }
+
+    fn press(&mut self, keycode: xkb::Keycode) -> Option<Key> {
+        let sym = self.state.key_get_one_sym(keycode);
+        if sym.is_modifier_key() || sym.raw() == 0 {
+            return None;
+        }
+        if let Some(console) = switch_console(sym, self.active(xkb::MOD_NAME_ALT)) {
+            return Some(Key::SwitchConsole(console));
+        }
+        if self.active(xkb::MOD_NAME_CTRL) && !self.active(xkb::MOD_NAME_ALT) {
+            return ctrl_letter(sym).map(Key::Ctrl);
+        }
+        if let Some(named) = named(sym) {
+            return Some(named);
+        }
+        if is_dead(sym) {
+            return Some(Key::Dead);
+        }
+        if self.active(xkb::MOD_NAME_ALT) {
+            // Alt with text is no character of the answer.
+            return None;
+        }
+        let mut text = self.state.key_get_utf8(keycode);
+        let key = single_char(&text).map(Key::Char);
+        text.zeroize();
+        key
+    }
+}
+
+/// One printable character, or nothing.
+fn single_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    (chars.next().is_none() && !first.is_control()).then_some(first)
+}
+
+fn is_dead(sym: Keysym) -> bool {
+    // dead_grave .. dead_greek, and the other dead_* keysyms of keysymdef.h.
+    (0xfe50..=0xfe93).contains(&sym.raw())
+}
+
+/// Ctrl with a letter, lower case.
+fn ctrl_letter(sym: Keysym) -> Option<char> {
+    let c = sym.key_char()?.to_ascii_lowercase();
+    c.is_ascii_lowercase().then_some(c)
+}
+
+/// `XF86Switch_VT_n`, or Alt with Fn.
+fn switch_console(sym: Keysym, alt: bool) -> Option<u8> {
+    let raw = sym.raw();
+    let first_vt = xkb::keysyms::KEY_XF86Switch_VT_1;
+    if (first_vt..first_vt + 12).contains(&raw) {
+        return u8::try_from(raw - first_vt + 1).ok();
+    }
+    if alt {
+        return function(raw);
+    }
+    None
+}
+
+fn function(raw: u32) -> Option<u8> {
+    let f1 = xkb::keysyms::KEY_F1;
+    (f1..f1 + 12)
+        .contains(&raw)
+        .then(|| u8::try_from(raw - f1 + 1).ok())
+        .flatten()
+}
+
+fn named(sym: Keysym) -> Option<Key> {
+    use xkb::keysyms as k;
+    let raw = sym.raw();
+    Some(match raw {
+        k::KEY_Return | k::KEY_KP_Enter => Key::Enter,
+        k::KEY_Escape => Key::Escape,
+        k::KEY_BackSpace => Key::Backspace,
+        k::KEY_Delete | k::KEY_KP_Delete => Key::Delete,
+        k::KEY_Tab | k::KEY_KP_Tab => Key::Tab,
+        k::KEY_ISO_Left_Tab => Key::BackTab,
+        k::KEY_Up | k::KEY_KP_Up => Key::Up,
+        k::KEY_Down | k::KEY_KP_Down => Key::Down,
+        k::KEY_Left | k::KEY_KP_Left => Key::Left,
+        k::KEY_Right | k::KEY_KP_Right => Key::Right,
+        k::KEY_Home | k::KEY_KP_Home => Key::Home,
+        k::KEY_End | k::KEY_KP_End => Key::End,
+        k::KEY_Prior | k::KEY_KP_Prior => Key::PageUp,
+        k::KEY_Next | k::KEY_KP_Next => Key::PageDown,
+        _ => return function(raw).map(Key::F),
+    })
+}
+
+/// One grabbed keyboard.
+struct Keyboard {
+    path: PathBuf,
+    device: RawDevice,
+}
+
+/// The keyboards under one devices directory, grabbed while input is held.
+pub struct Keyboards {
+    decoder: Decoder,
+    directory: PathBuf,
+    keyboards: Vec<Keyboard>,
+    watch: Option<Inotify>,
+}
+
+impl Keyboards {
+    /// Keyboards under `directory` (normally `/dev/input`), decoded with
+    /// exactly `tuple`. Nothing is opened until [`KeyboardSet::grab_all`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Decoder::new`].
+    pub fn new(tuple: &XkbTuple, directory: PathBuf) -> io::Result<Self> {
+        Ok(Self {
+            decoder: Decoder::new(tuple)?,
+            directory,
+            keyboards: Vec::new(),
+            watch: None,
+        })
+    }
+
+    /// How many keyboards are grabbed.
+    pub fn grabbed(&self) -> usize {
+        self.keyboards.len()
+    }
+
+    /// Opens `path` and, when it is a keyboard, grabs it. `Ok(false)` when
+    /// it is not a keyboard or cannot be opened yet (a node just created
+    /// may not have its permissions); an error only when a keyboard opened
+    /// could not be grabbed.
+    fn admit(&mut self, path: &Path) -> io::Result<bool> {
+        if !is_event_node(path) || self.keyboards.iter().any(|k| k.path == path) {
+            return Ok(false);
+        }
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+        else {
+            return Ok(false);
+        };
+        let Ok(mut device) = RawDevice::from_fd(OwnedFd::from(file)) else {
+            return Ok(false);
+        };
+        if !is_keyboard(&device) {
+            return Ok(false);
+        }
+        device.grab()?;
+        self.keyboards.push(Keyboard {
+            path: path.to_path_buf(),
+            device,
+        });
+        Ok(true)
+    }
+
+    /// New nodes reported by the watch; each keyboard among them is grabbed
+    /// before any of its events is read.
+    fn hotplug(&mut self) -> Result<(), LossReason> {
+        let Some(watch) = &mut self.watch else {
+            return Ok(());
+        };
+        let mut buffer = [0u8; 4096];
+        let mut names = Vec::new();
+        loop {
+            match watch.read_events(&mut buffer) {
+                Ok(events) => {
+                    let before = names.len();
+                    names.extend(events.filter_map(|e| e.name.map(OsStr::to_os_string)));
+                    if names.len() == before {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => return Err(LossReason::Keyboard),
+            }
+        }
+        let mut seen = HashSet::new();
+        for name in names {
+            if seen.insert(name.clone()) {
+                let path = self.directory.join(name);
+                self.admit(&path).map_err(|_| LossReason::Keyboard)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_event_node(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.starts_with("event"))
+}
+
+fn is_keyboard(device: &RawDevice) -> bool {
+    device.supported_events().contains(EventType::KEY)
+        && device
+            .supported_keys()
+            .is_some_and(|keys| keys.contains(KeyCode::KEY_A) && keys.contains(KeyCode::KEY_ENTER))
+}
+
+impl KeyboardSet for Keyboards {
+    fn grab_all(&mut self) -> io::Result<()> {
+        // Watch first, so that a keyboard plugged in during enumeration is
+        // seen by one or the other.
+        let watch = Inotify::init()?;
+        watch.watches().add(
+            &self.directory,
+            WatchMask::CREATE | WatchMask::ATTRIB | WatchMask::MOVED_TO,
+        )?;
+        self.watch = Some(watch);
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&self.directory)?
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        paths.sort();
+        for path in paths {
+            self.admit(&path)?;
+        }
+        Ok(())
+    }
+
+    fn release_all(&mut self) -> Outcome {
+        let mut outcome = Outcome::Applied;
+        for mut keyboard in self.keyboards.drain(..) {
+            // A device already gone holds no grab. Closing the one descriptor
+            // releases the grab too, as it is never duplicated or inherited.
+            if let Err(e) = keyboard.device.ungrab() {
+                if e.raw_os_error() != Some(libc::ENODEV) {
+                    outcome = Outcome::Unknown;
+                }
+            }
+        }
+        self.watch = None;
+        self.decoder.reset();
+        outcome
+    }
+
+    fn fds(&self) -> Vec<BorrowedFd<'_>> {
+        self.keyboards
+            .iter()
+            .map(|k| k.device.as_fd())
+            .chain(self.watch.as_ref().map(AsFd::as_fd))
+            .collect()
+    }
+
+    fn drain(&mut self, emit: &mut dyn FnMut(Key)) -> Result<(), LossReason> {
+        self.hotplug()?;
+        let Self {
+            decoder, keyboards, ..
+        } = self;
+        for keyboard in keyboards.iter_mut() {
+            let events = match keyboard.device.fetch_events() {
+                Ok(events) => events,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(_) => return Err(LossReason::Keyboard),
+            };
+            for event in events {
+                if event.event_type() == EventType::KEY {
+                    if let Some(key) = decoder.decode(event.code(), event.value()) {
+                        emit(key);
+                    }
+                } else if event.event_type() == EventType::SYNCHRONIZATION
+                    && event.code() == SYN_DROPPED
+                {
+                    decoder.reset();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "tests")]
+mod tests {
+    use super::*;
+
+    const KEY_Q: u16 = 16;
+    const KEY_E: u16 = 18;
+    const KEY_C: u16 = 46;
+    const KEY_ENTER: u16 = 28;
+    const KEY_LEFTCTRL: u16 = 29;
+    const KEY_LEFTSHIFT: u16 = 42;
+    const KEY_LEFTALT: u16 = 56;
+    const KEY_APOSTROPHE: u16 = 40;
+    const KEY_F2: u16 = 60;
+    const KEY_UP: u16 = 103;
+
+    fn tuple(layout: &str, variant: &str) -> XkbTuple {
+        XkbTuple {
+            rules: "evdev".into(),
+            model: "pc105".into(),
+            layout: layout.into(),
+            variant: variant.into(),
+            options: String::new(),
+        }
+    }
+
+    fn tap(decoder: &mut Decoder, code: u16) -> Option<Key> {
+        let key = decoder.decode(code, 1);
+        decoder.decode(code, 0);
+        key
+    }
+
+    #[test]
+    fn the_exact_layout_is_used() {
+        let mut fr = Decoder::new(&tuple("fr", "")).unwrap();
+        assert_eq!(tap(&mut fr, KEY_Q), Some(Key::Char('a')));
+        let mut us = Decoder::new(&tuple("us", "")).unwrap();
+        assert_eq!(tap(&mut us, KEY_Q), Some(Key::Char('q')));
+    }
+
+    #[test]
+    fn named_keys_shift_and_repeat() {
+        let mut us = Decoder::new(&tuple("us", "")).unwrap();
+        assert_eq!(tap(&mut us, KEY_ENTER), Some(Key::Enter));
+        assert_eq!(tap(&mut us, KEY_UP), Some(Key::Up));
+        assert_eq!(us.decode(KEY_LEFTSHIFT, 1), None);
+        assert_eq!(us.decode(KEY_Q, 1), Some(Key::Char('Q')));
+        assert_eq!(us.decode(KEY_Q, 2), Some(Key::Char('Q')));
+        assert_eq!(us.decode(KEY_Q, 0), None);
+        assert_eq!(us.decode(KEY_LEFTSHIFT, 0), None);
+        assert_eq!(tap(&mut us, KEY_Q), Some(Key::Char('q')));
+    }
+
+    #[test]
+    fn ctrl_letters_and_console_switches() {
+        let mut us = Decoder::new(&tuple("us", "")).unwrap();
+        us.decode(KEY_LEFTCTRL, 1);
+        assert_eq!(tap(&mut us, KEY_C), Some(Key::Ctrl('c')));
+        us.decode(KEY_LEFTALT, 1);
+        assert_eq!(tap(&mut us, KEY_F2), Some(Key::SwitchConsole(2)));
+        us.decode(KEY_LEFTCTRL, 0);
+        assert_eq!(tap(&mut us, KEY_F2), Some(Key::SwitchConsole(2)));
+        us.decode(KEY_LEFTALT, 0);
+        assert_eq!(tap(&mut us, KEY_F2), Some(Key::F(2)));
+    }
+
+    #[test]
+    fn a_dead_key_is_never_composed() {
+        let mut intl = Decoder::new(&tuple("us", "intl")).unwrap();
+        assert_eq!(tap(&mut intl, KEY_APOSTROPHE), Some(Key::Dead));
+        assert_eq!(tap(&mut intl, KEY_E), Some(Key::Char('e')));
+    }
+
+    #[test]
+    fn reset_forgets_held_modifiers() {
+        let mut us = Decoder::new(&tuple("us", "")).unwrap();
+        us.decode(KEY_LEFTSHIFT, 1);
+        us.reset();
+        assert_eq!(tap(&mut us, KEY_Q), Some(Key::Char('q')));
+    }
+
+    #[test]
+    fn no_fallback_for_an_unknown_or_empty_layout() {
+        assert!(Decoder::new(&tuple("zz-no-such-layout", "")).is_err());
+        assert!(Decoder::new(&tuple("", "")).is_err());
+    }
+
+    #[test]
+    fn a_directory_without_keyboards_grabs_none() {
+        let dir = std::env::temp_dir().join(format!("kms-keyboard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("event0"), b"").unwrap();
+        let mut keyboards = Keyboards::new(&tuple("us", ""), dir.clone()).unwrap();
+        keyboards.grab_all().unwrap();
+        assert_eq!(keyboards.grabbed(), 0);
+        assert_eq!(keyboards.fds().len(), 1, "only the hotplug watch");
+        let mut keys = Vec::new();
+        keyboards.drain(&mut |k| keys.push(k)).unwrap();
+        assert!(keys.is_empty());
+        assert_eq!(keyboards.release_all(), Outcome::Applied);
+        assert!(keyboards.fds().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
