@@ -182,39 +182,62 @@ pub struct Display {
     pending_since: Option<Instant>,
     /// Our buffer `1 - back` is scanned out (set after the first present).
     showing: bool,
-    /// A flip never completed, or a restoration failed: nothing more.
+    /// A flip never completed, an outcome is unknown, or a restoration
+    /// failed: nothing more is drawn, wiped, restored or destroyed.
     quarantined: bool,
+    /// The teardown ran (by `close` or at drop).
+    closed: bool,
     /// The next present must set the CRTC (first frame, master regained).
     regained: Arc<AtomicBool>,
     saved: Saved,
 }
 
 impl Display {
-    /// Takes the card, which the caller opened read-write with
-    /// `O_CLOEXEC` (for example `/dev/dri/card0`), becomes its master and
-    /// prepares the first connected output.
+    /// Opens the card at `path` (for example `/dev/dri/card0`) on a new
+    /// descriptor of its own and prepares one connected output.
+    ///
+    /// The descriptor is opened here, read-write, `O_CLOEXEC` and
+    /// non-blocking, never duplicated, never handed out for reading (see
+    /// [`Display::fd`]) and closed only with the display: this display is
+    /// the only submitter of flips on it and the only reader of its events.
+    /// Events already queued on it at open are read and discarded. These
+    /// are properties of this code within one process that does not fork;
+    /// nothing here proves that no other process holds the card.
     ///
     /// # Errors
     ///
-    /// Any DRM error, no connected connector, no usable CRTC or no mode.
-    pub fn open(card: File) -> io::Result<Self> {
-        // Events are read only when ready; a read with nothing ready
-        // returns `WouldBlock` instead of waiting.
-        let flags = rustix::fs::fcntl_getfl(&card)?;
-        rustix::fs::fcntl_setfl(&card, flags | rustix::fs::OFlags::NONBLOCK)?;
+    /// Any DRM error, an incomplete snapshot of the outputs, no connected
+    /// connector, no usable CRTC or no mode.
+    pub fn open(path: &std::path::Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let card: File = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
         // Master is not taken here: the console owner takes it in its
         // acquisition, after its console is in graphics mode. Reading
         // resources and allocating dumb buffers need no master.
         let card = Card(Arc::new(card), Arc::new(Mutex::new(())));
+        // Nothing queued before this display existed is taken as its own.
+        loop {
+            match card.receive_events() {
+                Ok(events) => events.for_each(drop),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+        }
         let resources = card.resource_handles()?;
         // Every connector, with the CRTC it is on now.
         let mut all = Vec::new();
         for handle in resources.connectors() {
             let info = card.get_connector(*handle, false)?;
-            let on = info
-                .current_encoder()
-                .and_then(|encoder| card.get_encoder(encoder).ok())
-                .and_then(|encoder| encoder.crtc());
+            // A snapshot that cannot be read whole is refused: a CRTC that
+            // looks free might drive another output.
+            let on = match info.current_encoder() {
+                Some(encoder) => card.get_encoder(encoder)?.crtc(),
+                None => None,
+            };
             all.push((info, on));
         }
         let usable = |info: &connector::Info| {
@@ -274,10 +297,12 @@ impl Display {
             pending_since: None,
             showing: false,
             quarantined: false,
+            closed: false,
             regained: Arc::new(AtomicBool::new(true)),
             saved,
         };
-        // On error, Drop destroys what was made: nothing was shown yet.
+        // On error, Drop destroys what was made: nothing was shown yet;
+        // an allocation of unknown outcome quarantines instead.
         for index in 0..2 {
             display.buffers[index] = display.allocate()?;
         }
@@ -288,7 +313,7 @@ impl Display {
         Ok(display)
     }
 
-    fn allocate(&self) -> io::Result<Buffer> {
+    fn allocate(&mut self) -> io::Result<Buffer> {
         let mut dumb =
             self.card
                 .create_dumb_buffer((self.width, self.height), DrmFourcc::Xrgb8888, BPP)?;
@@ -300,7 +325,11 @@ impl Display {
         {
             Ok(framebuffer) => framebuffer,
             Err(error) => {
-                let _ = self.card.destroy_dumb_buffer(dumb);
+                // A refusal before any effect leaves only the dumb buffer;
+                // anything else may have made a framebuffer of it.
+                if !no_effect(&error) || self.card.destroy_dumb_buffer(dumb).is_err() {
+                    self.quarantined = true;
+                }
                 return Err(error);
             }
         };
@@ -313,19 +342,15 @@ impl Display {
             dumb: Some(dumb),
             framebuffer: Some(framebuffer),
         };
-        match checked {
-            Ok(true) => Ok(buffer),
-            Ok(false) => {
-                buffer.destroy(&self.card);
-                Err(io::Error::other(
-                    "the driver's buffer is smaller than its mode",
-                ))
-            }
-            Err(error) => {
-                buffer.destroy(&self.card);
-                Err(error)
-            }
+        let error = match checked {
+            Ok(true) => return Ok(buffer),
+            Ok(false) => io::Error::other("the driver's buffer is smaller than its mode"),
+            Err(error) => error,
+        };
+        if buffer.destroy(&self.card).is_err() {
+            self.quarantined = true;
         }
+        Err(error)
     }
 
     /// The output's size in pixels.
@@ -390,23 +415,43 @@ impl Display {
         let _hold = card.hold();
         if self.regained.load(SeqCst) {
             // A full mode set replaces the scanout at once: the previous
-            // front is retired when this returns.
-            self.card.set_crtc(
+            // front is retired when this returns. A refusal proved to have
+            // had no effect changes nothing; any other error may have put
+            // this buffer on screen, so the display is quarantined.
+            if let Err(error) = self.card.set_crtc(
                 self.crtc,
                 Some(framebuffer),
                 (0, 0),
                 &self.connectors,
                 Some(self.mode),
-            )?;
+            ) {
+                if !no_effect(&error) {
+                    self.quarantined = true;
+                }
+                return Err(error);
+            }
             self.regained.store(false, SeqCst);
             self.showing = true;
             self.back ^= 1;
             return Ok(());
         }
-        self.card
-            .page_flip(self.crtc, framebuffer, PageFlipFlags::EVENT, None)?;
+        // The buffer is in flight from before the request: nothing may
+        // touch it whatever the request's outcome, unless the kernel proved
+        // it refused without effect.
         self.pending = true;
         self.pending_since = Some(Instant::now());
+        if let Err(error) = self
+            .card
+            .page_flip(self.crtc, framebuffer, PageFlipFlags::EVENT, None)
+        {
+            if no_effect(&error) {
+                self.pending = false;
+                self.pending_since = None;
+            } else {
+                self.quarantined = true;
+            }
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -415,8 +460,9 @@ impl Display {
         self.pending
     }
 
-    /// The card's descriptor, to poll for readability before
-    /// [`Display::complete`].
+    /// The card's descriptor, only to poll for readability before
+    /// [`Display::complete`]. Reading events from it elsewhere would break
+    /// the correlation of flips: the host must not.
     pub fn fd(&self) -> BorrowedFd<'_> {
         self.card.as_fd()
     }
@@ -444,14 +490,26 @@ impl Display {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(error) => return Err(error),
         };
-        let mut done = false;
+        // drm 0.15 names only the CRTC of a flip. With one flip
+        // outstanding and this display the only submitter and reader, the
+        // one event for this CRTC is that flip's. A second one, or one with
+        // nothing outstanding, makes the correlation ambiguous: quarantine.
+        let mut matched = 0_u32;
         for event in events {
             if let DrmEvent::PageFlip(flip) = event {
-                if flip.crtc == self.crtc && self.pending {
-                    done = true;
+                if flip.crtc == self.crtc {
+                    matched += 1;
                 }
             }
         }
+        let done = match (matched, self.pending) {
+            (0, _) => false,
+            (1, true) => true,
+            _ => {
+                self.quarantined = true;
+                return Err(io::Error::other("a page flip event that is not ours"));
+            }
+        };
         if done {
             // The flipped-to buffer is front; the previous front is retired
             // and becomes the back buffer.
@@ -528,36 +586,71 @@ impl Display {
     }
 }
 
-impl Drop for Display {
-    fn drop(&mut self) {
-        // No flip may be outstanding while the scanout is changed.
-        if self.settle().is_err() || self.quarantined {
-            return;
+impl Display {
+    /// Gives the output back and frees the buffers, reporting how it went.
+    ///
+    /// In order: any outstanding flip completes; the saved CRTC state is
+    /// set again, or, if the kernel proved it refused that without effect
+    /// (the saved framebuffer may be gone), the CRTC is disabled; only then
+    /// are the buffers wiped and destroyed, each framebuffer removed before
+    /// its dumb buffer. A step of unknown outcome stops everything after
+    /// it (quarantine): what remains is released when the card's
+    /// descriptor closes, as far as the kernel does.
+    ///
+    /// # Errors
+    ///
+    /// The first step that failed; the display is then quarantined.
+    pub fn close(mut self) -> io::Result<()> {
+        self.teardown()
+    }
+
+    fn teardown(&mut self) -> io::Result<()> {
+        if self.closed {
+            return Ok(());
         }
+        self.closed = true;
+        self.usable()?;
+        self.settle()?;
         let card = self.card.clone();
         let _hold = card.hold();
         if self.showing {
-            // The previous state, else the CRTC off; only then is none of
-            // our buffers scanned out.
-            let restored = self
-                .card
-                .set_crtc(
-                    self.crtc,
-                    self.saved.framebuffer,
-                    self.saved.position,
-                    &self.connectors,
-                    self.saved.mode,
-                )
-                .or_else(|_| self.card.set_crtc(self.crtc, None, (0, 0), &[], None));
-            if restored.is_err() {
+            let restored = card.set_crtc(
+                self.crtc,
+                self.saved.framebuffer,
+                self.saved.position,
+                &self.connectors,
+                self.saved.mode,
+            );
+            let off = match restored {
+                Ok(()) => Ok(()),
+                Err(error) if no_effect(&error) => {
+                    card.set_crtc(self.crtc, None, (0, 0), &[], None)
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = off {
                 self.quarantined = true;
-                return;
+                return Err(error);
+            }
+            self.showing = false;
+        }
+        for index in 0..2 {
+            let buffer = std::mem::replace(&mut self.buffers[index], Buffer::empty());
+            let mut buffer = buffer;
+            let zeroed = buffer.zero(&card);
+            if let Err(error) = zeroed.and_then(|()| buffer.destroy(&card)) {
+                self.quarantined = true;
+                return Err(error);
             }
         }
-        for buffer in &mut self.buffers {
-            let _ = buffer.zero(&card);
-            std::mem::replace(buffer, Buffer::empty()).destroy(&card);
-        }
+        Ok(())
+    }
+}
+
+impl Drop for Display {
+    fn drop(&mut self) {
+        // Nothing to report to: `close` is the reporting path.
+        let _ = self.teardown();
     }
 }
 
@@ -578,19 +671,34 @@ impl Buffer {
         Ok(())
     }
 
-    fn destroy(self, card: &Card) {
+    /// Removes the framebuffer, then destroys the dumb buffer; a
+    /// framebuffer that cannot be removed keeps its dumb buffer, untouched.
+    fn destroy(self, card: &Card) -> io::Result<()> {
         if let Some(framebuffer) = self.framebuffer {
-            let _ = card.destroy_framebuffer(framebuffer);
+            card.destroy_framebuffer(framebuffer)?;
         }
         if let Some(dumb) = self.dumb {
-            let _ = card.destroy_dumb_buffer(dumb);
+            card.destroy_dumb_buffer(dumb)?;
         }
+        Ok(())
     }
 }
 
 fn pitch_of(dumb: &DumbBuffer) -> usize {
     use drm::buffer::Buffer as _;
     usize::try_from(dumb.pitch()).unwrap_or(usize::MAX)
+}
+
+/// Whether the kernel refused before any effect. To be qualified on the
+/// pinned kernel per ioctl: `EINVAL` (an argument checked first), `EACCES`
+/// and `EPERM` (not master), `EBUSY` (a flip already queued) and `ENOENT`
+/// (an object id that does not exist). Anything else is an unknown
+/// outcome.
+fn no_effect(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::EACCES | libc::EPERM | libc::EBUSY | libc::ENOENT)
+    )
 }
 
 fn not_found(what: &str) -> io::Error {
