@@ -1035,8 +1035,12 @@ fn the_owner_thread_follows_the_signals_and_restores_at_exit() {
     };
     assert!(next > g);
     assert!(!handle.failed());
-    let restorations = handle.exit().unwrap();
-    assert!(restorations.iter().all(|r| r.outcome == Outcome::Applied));
+    let teardown = handle.exit().unwrap();
+    assert!(teardown.confirmed);
+    assert!(teardown
+        .restorations
+        .iter()
+        .all(|r| r.outcome == Outcome::Applied));
     assert_eq!(console.snapshot(), (AUTO, KD_TEXT, K_UNICODE, false));
 }
 

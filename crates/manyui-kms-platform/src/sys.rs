@@ -277,7 +277,10 @@ impl Tty {
     }
 }
 
-/// Whether two termios agree on every field `tcsetattr` sets.
+/// Whether two termios agree on the fields compared: the four mode words
+/// and the sixteen special characters of [`SPECIAL`]. The line discipline,
+/// the speeds and `VSWTC` are not compared: acquisition changes only the
+/// local modes, so these stay as they were read.
 fn same(a: &rustix::termios::Termios, b: &rustix::termios::Termios) -> bool {
     a.input_modes == b.input_modes
         && a.output_modes == b.output_modes

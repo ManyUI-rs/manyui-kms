@@ -919,21 +919,21 @@ impl OwnerHandle {
     }
 
     /// Closes input, restores the console (§7) and ends the thread.
-    pub fn exit(mut self) -> io::Result<Vec<StepReport>> {
+    pub fn exit(mut self) -> io::Result<Teardown> {
         self.stop()
     }
 
-    fn stop(&mut self) -> io::Result<Vec<StepReport>> {
+    fn stop(&mut self) -> io::Result<Teardown> {
         let Some(thread) = self.thread.take() else {
-            return Ok(Vec::new());
+            return Ok(Teardown::from_reply(None));
         };
         let (reply, answer) = mpsc::channel();
         let sent = self.command(Command::Exit(reply));
-        let restorations = answer.recv().unwrap_or_default();
+        let restorations = answer.recv().ok();
         thread
             .join()
             .map_err(|_| io::Error::other("console owner panicked"))?;
-        sent.map(|()| restorations)
+        sent.map(|()| Teardown::from_reply(restorations))
     }
 
     fn command(&self, command: Command) -> io::Result<()> {
@@ -942,6 +942,33 @@ impl OwnerHandle {
             .map_err(|_| io::Error::other("console owner gone"))?;
         self.wake();
         Ok(())
+    }
+}
+
+/// How the console was given back at exit (§7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Teardown {
+    /// The restorations reported by the owner, in order.
+    pub restorations: Vec<StepReport>,
+    /// Whether every restoration was applied and confirmed. False when the
+    /// owner was invalid, stopped at an unconfirmed step, ended without
+    /// answering or had already exited: the console state is then unknown.
+    pub confirmed: bool,
+}
+
+impl Teardown {
+    fn from_reply(reply: Option<Vec<StepReport>>) -> Self {
+        // An exit always reports at least the input flush; an empty answer
+        // comes from an invalid or already exited owner.
+        let restorations = reply.unwrap_or_default();
+        let confirmed = !restorations.is_empty()
+            && restorations
+                .iter()
+                .all(|report| report.outcome == Outcome::Applied);
+        Self {
+            restorations,
+            confirmed,
+        }
     }
 }
 
