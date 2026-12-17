@@ -12,6 +12,12 @@
 //! sets and clears *sending* for its own generation around the one
 //! irreversible action, sending a secret answer. A closed generation never
 //! reopens: input opens again only as a newer generation.
+//!
+//! Handshake: after a loss, the host acknowledges the closed generation
+//! ([`InputWord::acknowledge_loss`]) once its `Session` has confirmed the
+//! erasing of partial entries. The next generation opens only after that,
+//! so that no key of a new generation reaches a host that has not yet
+//! handled the loss of the previous one.
 
 #[cfg(not(target_has_atomic = "64"))]
 compile_error!("the input word needs native 64-bit atomics");
@@ -62,7 +68,11 @@ pub enum SendEnd {
 
 /// The shared input word.
 #[derive(Debug)]
-pub struct InputWord(AtomicU64);
+pub struct InputWord {
+    word: AtomicU64,
+    /// The newest closed generation whose loss the host has handled.
+    acknowledged: AtomicU64,
+}
 
 impl Default for InputWord {
     fn default() -> Self {
@@ -74,49 +84,74 @@ impl InputWord {
     /// A word closed at generation 0: nothing is admitted until the console
     /// owner opens generation 1.
     pub const fn new() -> Self {
-        Self(AtomicU64::new(CLOSED))
+        Self {
+            word: AtomicU64::new(CLOSED),
+            acknowledged: AtomicU64::new(0),
+        }
     }
 
     /// The state at this instant; not a lease.
     pub fn state(&self) -> State {
-        decode(self.0.load(SeqCst))
+        decode(self.word.load(SeqCst))
     }
 
     /// Admission of one key of generation `g`: one load compared to
     /// `Open(g)`. This is the linearisation point against revocation.
     pub fn admits(&self, g: Generation) -> bool {
-        self.0.load(SeqCst) == encode(g)
+        self.word.load(SeqCst) == encode(g)
     }
 
     /// Console owner only: closes the current generation with one
     /// fetch-or. Returns the generation it closed, or `None` when it was
     /// closed already. Cannot fail and never waits for the host.
     pub fn close(&self) -> Option<Generation> {
-        let before = self.0.fetch_or(CLOSED, SeqCst);
+        let before = self.word.fetch_or(CLOSED, SeqCst);
         (before & CLOSED == 0).then_some(Generation(before >> 2))
     }
 
     /// Console owner only: opens the next generation. Refused while the
     /// word is open, while a send of the closed generation is unresolved,
-    /// and once the generations are exhausted, in which case input stays
-    /// closed for good.
+    /// until the host has acknowledged the loss of the closed generation
+    /// (generation 0 needs none), and once the generations are exhausted,
+    /// in which case input stays closed for good.
     pub fn open_next(&self) -> Option<Generation> {
-        let current = self.0.load(SeqCst);
+        let current = self.word.load(SeqCst);
         if current & FLAGS != CLOSED {
             return None;
         }
+        if self.acknowledged.load(SeqCst) < current >> 2 {
+            return None;
+        }
         let next = (current >> 2).checked_add(1).filter(|g| *g <= LAST)?;
-        self.0
+        self.word
             .compare_exchange(current, next << 2, SeqCst, SeqCst)
             .ok()
             .map(|_| Generation(next))
+    }
+
+    /// Host only: the loss of `g` is handled; partial entries are erased
+    /// and confirmed by the `Session`. Acknowledging a generation that is
+    /// still open or newer than the word's has no effect on admission; an
+    /// older acknowledgement never lowers a newer one.
+    pub fn acknowledge_loss(&self, g: Generation) {
+        let current = self.word.load(SeqCst);
+        if current & CLOSED != 0 && g.0 == current >> 2 {
+            self.acknowledged.fetch_max(g.0, SeqCst);
+        }
+    }
+
+    /// Whether the loss of the closed generation still waits for the
+    /// host's acknowledgement.
+    pub fn loss_unacknowledged(&self) -> bool {
+        let current = self.word.load(SeqCst);
+        current & CLOSED != 0 && self.acknowledged.load(SeqCst) < current >> 2
     }
 
     /// Host only: the commit point of a secret answer whose keys were all
     /// admitted under `g`. `Open(g)` → `Sending(g)`; a refusal means the
     /// answer is dropped and nothing is sent. Never retried.
     pub fn begin_send(&self, g: Generation) -> bool {
-        self.0
+        self.word
             .compare_exchange(encode(g), encode(g) | SENDING, SeqCst, SeqCst)
             .is_ok()
     }
@@ -130,7 +165,7 @@ impl InputWord {
     pub fn end_send(&self, g: Generation) -> SendEnd {
         let sending = encode(g) | SENDING;
         if self
-            .0
+            .word
             .compare_exchange(sending, encode(g), SeqCst, SeqCst)
             .is_ok()
         {
@@ -139,7 +174,7 @@ impl InputWord {
         // A loss raced the write: only `Closed(g)` with *sending* can be
         // there, since reacquisition waits for *sending* to clear.
         let _ = self
-            .0
+            .word
             .compare_exchange(sending | CLOSED, encode(g) | CLOSED, SeqCst, SeqCst);
         SendEnd::InFlightAtLoss
     }
@@ -150,10 +185,10 @@ impl InputWord {
     pub fn fail_send(&self, g: Generation) {
         let sending = encode(g) | SENDING;
         let _ = self
-            .0
+            .word
             .compare_exchange(sending, sending | CLOSED, SeqCst, SeqCst);
         let _ = self
-            .0
+            .word
             .compare_exchange(sending | CLOSED, encode(g) | CLOSED, SeqCst, SeqCst);
     }
 }
@@ -183,6 +218,8 @@ pub enum LossReason {
     SwitchedAway,
     /// A keyboard could not be grabbed, or was removed.
     Keyboard,
+    /// The layout changed: keys decoded with the old one are void.
+    Layout,
     /// Access was taken away: a keyboard revoked (`EVIOCREVOKE`), DRM
     /// master or the seat lost.
     Revoked,
@@ -206,6 +243,8 @@ pub enum Stage {
     Return,
     /// §7.
     Exit,
+    /// A change of keyboard layout while input is held.
+    Layout,
 }
 
 /// A key decoded with the exact XKB tuple of the session.
@@ -291,6 +330,13 @@ pub enum Step {
     Release,
     Acknowledge,
     DrmMaster,
+    /// The console's termios: echo, canonical mode and signals off at
+    /// acquisition, restored at exit.
+    Termios,
+    /// `TCIFLUSH` of the console's input queue.
+    InputFlush,
+    /// The keyboard layout's compilation.
+    Layout,
 }
 
 /// One step and its outcome.
@@ -351,6 +397,8 @@ mod tests {
         assert_eq!(word.close(), Some(g));
         assert_eq!(word.close(), None);
         assert!(!word.admits(g));
+        assert_eq!(word.open_next(), None, "the loss is not acknowledged");
+        word.acknowledge_loss(g);
         let next = word.open_next().unwrap();
         assert!(next > g);
         assert!(!word.admits(g));
@@ -388,6 +436,7 @@ mod tests {
                 sending: false
             }
         );
+        word.acknowledge_loss(g);
         let next = word.open_next().unwrap();
         // A late end of g leaves g+1 untouched.
         assert_eq!(word.end_send(g), SendEnd::InFlightAtLoss);
@@ -408,6 +457,7 @@ mod tests {
                 sending: false
             }
         );
+        word.acknowledge_loss(g);
         let next = word.open_next().unwrap();
         assert!(next > g);
     }
@@ -439,8 +489,29 @@ mod tests {
 
     #[test]
     fn exhausted_generations_keep_input_closed() {
-        let word = InputWord(AtomicU64::new((LAST << 2) | CLOSED));
+        let word = InputWord {
+            word: AtomicU64::new((LAST << 2) | CLOSED),
+            acknowledged: AtomicU64::new(LAST),
+        };
         assert_eq!(word.open_next(), None);
+    }
+
+    #[test]
+    fn a_host_that_never_acknowledges_keeps_input_closed() {
+        let word = InputWord::new();
+        let g = word.open_next().unwrap();
+        assert!(!word.loss_unacknowledged());
+        word.close();
+        assert!(word.loss_unacknowledged());
+        // An acknowledgement of an older or open generation does nothing.
+        word.acknowledge_loss(Generation(0));
+        assert_eq!(word.open_next(), None);
+        word.acknowledge_loss(g);
+        assert!(!word.loss_unacknowledged());
+        let next = word.open_next().unwrap();
+        word.acknowledge_loss(next);
+        word.close();
+        assert_eq!(word.open_next(), None, "acknowledging while open is void");
     }
 
     #[test]

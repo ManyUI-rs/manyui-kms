@@ -11,6 +11,37 @@
 //! the dead key visibly. A compose table would turn the pair into one
 //! character and defeat that refusal, so none is loaded.
 //!
+//! # Barriers and the EnterGate guarantee
+//!
+//! Whatever a device had queued when it is grabbed (at acquisition, at a
+//! return, or when plugged in) is read and discarded at once, and the
+//! decoder forgets its state: no event from before the barrier becomes a
+//! key. A modifier held across the barrier is therefore not known after
+//! it, and a release with no matching press only updates modifiers in a
+//! fresh state, which is harmless.
+//!
+//! EnterGate: the decoder never delivers a repeat (evdev value 2) of
+//! Enter, Escape, Ctrl with a letter, a console switch or a function key;
+//! only text characters, Backspace and the arrows repeat. A key held across
+//! a barrier (a loss, a layout change, a return) only gives repeats, so one
+//! of those keys needs a fresh press to act. This needs no keyboard
+//! identity: a repeat is refused whichever device sends it.
+//!
+//! # Failing closed
+//!
+//! * `SYN_DROPPED` (the kernel dropped events: key state unknown), a
+//!   hotplug watch overflow (`IN_Q_OVERFLOW`) or error end the generation
+//!   (`Err(LossReason::Keyboard)`).
+//! * Enumeration: an error reading the devices directory or one of its
+//!   entries fails [`KeyboardSet::grab_all`]: the set would be incomplete.
+//! * An event node that cannot be opened: `ENOENT` or `ENODEV` means it is
+//!   gone and it is skipped; any other error fails `grab_all` (or `drain`,
+//!   for a node plugged in), since it cannot be shown not to be a keyboard.
+//!   A node just created may not have its permissions yet: the loss that
+//!   follows is retaken by the console owner once it has them.
+//! * A node that is not an evdev device (`ENOTTY` or `EINVAL` from the
+//!   evdev version query) cannot be a keyboard and is skipped.
+//!
 //! Residual copies outside this module's control (`kms-input.md` §8): the
 //! kernel's evdev buffers, the `evdev` crate's event buffer (raw codes, not
 //! text), libxkbcommon's state, and the `String` that the `xkbcommon` binding
@@ -27,12 +58,12 @@ use std::path::{Path, PathBuf};
 
 use evdev::raw_stream::RawDevice;
 use evdev::{EventType, KeyCode};
-use inotify::{Inotify, WatchMask};
+use inotify::{EventMask, Inotify, WatchMask};
 use manyui_kms_core::input::{Key, LossReason, Outcome};
 use xkbcommon::xkb::{self, Keysym};
 use zeroize::Zeroize;
 
-use crate::console::KeyboardSet;
+use crate::console::{GrabFailure, KeyboardSet};
 
 /// The exact XKB tuple the engine gives (I18N-003): no fallback.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -118,7 +149,8 @@ impl Decoder {
                 return None;
             }
             1 => {}
-            2 => return self.press(keycode),
+            // EnterGate: only text, Backspace and the arrows repeat.
+            2 => return self.press(keycode).filter(|key| repeats(*key)),
             _ => return None,
         }
         // The keysym is read before the press changes the modifiers, as
@@ -161,6 +193,14 @@ impl Decoder {
     }
 }
 
+/// Whether a held key may repeat (the EnterGate guarantee).
+const fn repeats(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Char(_) | Key::Backspace | Key::Up | Key::Down | Key::Left | Key::Right
+    )
+}
+
 /// One printable character, or nothing.
 fn single_char(text: &str) -> Option<char> {
     let mut chars = text.chars();
@@ -168,9 +208,14 @@ fn single_char(text: &str) -> Option<char> {
     (chars.next().is_none() && !first.is_control()).then_some(first)
 }
 
+/// The dead and compose family: every `dead_*` keysym of the xkbcommon
+/// 0.9 table (0xfe50..=0xfe6f, 0xfe80..=0xfe8c, 0xfe90..=0xfe93, with the
+/// unassigned codes between them), `Multi_key` (Compose, 0xff20) and the
+/// input-method keys `Codeinput`, `SingleCandidate`, `MultipleCandidate`
+/// and `PreviousCandidate`. Each gives [`Key::Dead`], refused visibly.
 fn is_dead(sym: Keysym) -> bool {
-    // dead_grave .. dead_greek, and the other dead_* keysyms of keysymdef.h.
-    (0xfe50..=0xfe93).contains(&sym.raw())
+    let raw = sym.raw();
+    (0xfe50..=0xfe93).contains(&raw) || matches!(raw, 0xff20 | 0xff37 | 0xff3c..=0xff3e)
 }
 
 /// Ctrl with a letter, lower case.
@@ -257,28 +302,36 @@ impl Keyboards {
         self.keyboards.len()
     }
 
-    /// Opens `path` and, when it is a keyboard, grabs it. `Ok(false)` when
-    /// it is not a keyboard or cannot be opened yet (a node just created
-    /// may not have its permissions); an error only when a keyboard opened
-    /// could not be grabbed.
-    fn admit(&mut self, path: &Path) -> io::Result<bool> {
+    /// Opens `path` and, when it is a keyboard, grabs it and discards what
+    /// it had queued (the barrier). `Ok(false)` when it is gone, not an
+    /// evdev device or not a keyboard; see the module documentation for
+    /// the errors.
+    fn admit(&mut self, path: &Path) -> Result<bool, Admission> {
         if !is_event_node(path) || self.keyboards.iter().any(|k| k.path == path) {
             return Ok(false);
         }
-        let Ok(file) = OpenOptions::new()
+        let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(path)
-        else {
-            return Ok(false);
+        {
+            Ok(file) => file,
+            Err(error) if gone(&error) => return Ok(false),
+            Err(error) => return Err(Admission::Open(error)),
         };
-        let Ok(mut device) = RawDevice::from_fd(OwnedFd::from(file)) else {
-            return Ok(false);
+        let mut device = match RawDevice::from_fd(OwnedFd::from(file)) {
+            Ok(device) => device,
+            Err(error) if gone(&error) || not_evdev(&error) => return Ok(false),
+            Err(error) => return Err(Admission::Open(error)),
         };
         if !is_keyboard(&device) {
             return Ok(false);
         }
-        device.grab()?;
+        device.grab().map_err(Admission::Grab)?;
+        // The barrier: nothing queued before the grab becomes a key. On an
+        // error the device is dropped, which closes it and its grab.
+        discard_queued(&mut device).map_err(Admission::Open)?;
+        self.decoder.reset();
         self.keyboards.push(Keyboard {
             path: path.to_path_buf(),
             device,
@@ -297,9 +350,21 @@ impl Keyboards {
         loop {
             match watch.read_events(&mut buffer) {
                 Ok(events) => {
-                    let before = names.len();
-                    names.extend(events.filter_map(|e| e.name.map(OsStr::to_os_string)));
-                    if names.len() == before {
+                    let mut any = false;
+                    for event in events {
+                        any = true;
+                        if event.mask.contains(EventMask::Q_OVERFLOW)
+                            || event.mask.contains(EventMask::IGNORED)
+                        {
+                            // Events lost, or the watch is gone: a keyboard
+                            // may have been missed.
+                            return Err(LossReason::Keyboard);
+                        }
+                        if let Some(name) = event.name {
+                            names.push(name.to_os_string());
+                        }
+                    }
+                    if !any {
                         break;
                     }
                 }
@@ -318,6 +383,39 @@ impl Keyboards {
     }
 }
 
+/// Why a node could not be admitted.
+enum Admission {
+    /// Opening, querying or draining it failed.
+    Open(io::Error),
+    /// `EVIOCGRAB` failed.
+    Grab(io::Error),
+}
+
+/// The node is gone.
+fn gone(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENODEV))
+}
+
+/// The node answers no evdev query: it is no input device.
+fn not_evdev(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOTTY | libc::EINVAL))
+}
+
+/// Reads and drops everything a device has queued.
+fn discard_queued(device: &mut RawDevice) -> io::Result<()> {
+    loop {
+        match device.fetch_events() {
+            Ok(events) => {
+                if events.count() == 0 {
+                    return Ok(());
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn is_event_node(path: &Path) -> bool {
     path.file_name()
         .and_then(OsStr::to_str)
@@ -332,22 +430,42 @@ fn is_keyboard(device: &RawDevice) -> bool {
 }
 
 impl KeyboardSet for Keyboards {
-    fn grab_all(&mut self) -> io::Result<()> {
+    fn grab_all(&mut self) -> Result<(), GrabFailure> {
+        let enumeration = |error: io::Error| GrabFailure {
+            error,
+            grabbed: 0,
+            at_grab: false,
+        };
         // Watch first, so that a keyboard plugged in during enumeration is
         // seen by one or the other.
-        let watch = Inotify::init()?;
-        watch.watches().add(
-            &self.directory,
-            WatchMask::CREATE | WatchMask::ATTRIB | WatchMask::MOVED_TO,
-        )?;
+        let watch = Inotify::init().map_err(enumeration)?;
+        watch
+            .watches()
+            .add(
+                &self.directory,
+                WatchMask::CREATE | WatchMask::ATTRIB | WatchMask::MOVED_TO,
+            )
+            .map_err(enumeration)?;
         self.watch = Some(watch);
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(&self.directory)?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .collect();
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(&self.directory).map_err(enumeration)? {
+            paths.push(entry.map_err(enumeration)?.path());
+        }
         paths.sort();
         for path in paths {
-            self.admit(&path)?;
+            if let Err(admission) = self.admit(&path) {
+                let (error, at_grab) = match admission {
+                    Admission::Open(error) => (error, false),
+                    Admission::Grab(error) => (error, true),
+                };
+                return Err(GrabFailure {
+                    error,
+                    grabbed: self.keyboards.len(),
+                    at_grab,
+                });
+            }
         }
+        self.decoder.reset();
         Ok(())
     }
 
@@ -394,7 +512,9 @@ impl KeyboardSet for Keyboards {
                 } else if event.event_type() == EventType::SYNCHRONIZATION
                     && event.code() == SYN_DROPPED
                 {
+                    // Key state is unknown: the generation ends.
                     decoder.reset();
+                    return Err(LossReason::Keyboard);
                 }
             }
         }
@@ -426,6 +546,9 @@ mod tests {
     const KEY_APOSTROPHE: u16 = 40;
     const KEY_F2: u16 = 60;
     const KEY_UP: u16 = 103;
+    const KEY_ESC: u16 = 1;
+    const KEY_BACKSPACE: u16 = 14;
+    const KEY_RIGHTALT: u16 = 100;
 
     fn tuple(layout: &str, variant: &str) -> XkbTuple {
         XkbTuple {
@@ -435,6 +558,49 @@ mod tests {
             variant: variant.into(),
             options: String::new(),
         }
+    }
+
+    #[test]
+    fn enter_and_the_other_acting_keys_never_repeat() {
+        let mut us = Decoder::new(&tuple("us", "")).unwrap();
+        assert_eq!(us.decode(KEY_ENTER, 1), Some(Key::Enter));
+        assert_eq!(us.decode(KEY_ENTER, 2), None);
+        us.decode(KEY_ENTER, 0);
+        assert_eq!(us.decode(KEY_ESC, 1), Some(Key::Escape));
+        assert_eq!(us.decode(KEY_ESC, 2), None);
+        us.decode(KEY_ESC, 0);
+        assert_eq!(us.decode(KEY_F2, 2), None);
+        us.decode(KEY_LEFTCTRL, 1);
+        assert_eq!(us.decode(KEY_C, 1), Some(Key::Ctrl('c')));
+        assert_eq!(us.decode(KEY_C, 2), None);
+        us.decode(KEY_C, 0);
+        us.decode(KEY_LEFTCTRL, 0);
+        // Text, Backspace and the arrows repeat.
+        assert_eq!(us.decode(KEY_Q, 2), Some(Key::Char('q')));
+        assert_eq!(us.decode(KEY_BACKSPACE, 2), Some(Key::Backspace));
+        assert_eq!(us.decode(KEY_UP, 2), Some(Key::Up));
+    }
+
+    #[test]
+    fn an_enter_held_across_a_barrier_needs_a_fresh_press() {
+        let mut us = Decoder::new(&tuple("us", "")).unwrap();
+        // Pressed before the barrier: that press is discarded with the
+        // queue; afterwards only repeats arrive.
+        us.reset();
+        assert_eq!(us.decode(KEY_ENTER, 2), None);
+        assert_eq!(us.decode(KEY_ENTER, 2), None);
+        // Its release only updates a fresh state.
+        assert_eq!(us.decode(KEY_ENTER, 0), None);
+        assert_eq!(us.decode(KEY_ENTER, 1), Some(Key::Enter));
+    }
+
+    #[test]
+    fn compose_is_refused_as_a_dead_key() {
+        let mut compose = tuple("us", "");
+        compose.options = "compose:ralt".into();
+        let mut us = Decoder::new(&compose).unwrap();
+        assert_eq!(tap(&mut us, KEY_RIGHTALT), Some(Key::Dead));
+        assert_eq!(tap(&mut us, KEY_E), Some(Key::Char('e')));
     }
 
     fn tap(decoder: &mut Decoder, code: u16) -> Option<Key> {
