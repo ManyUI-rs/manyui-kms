@@ -834,6 +834,12 @@ fn proven_no_effect(error: &io::Error) -> bool {
         .is_some_and(|errno| NO_EFFECT_ERRNOS.contains(&errno))
 }
 
+/// Whether the last restoration recorded is confirmed.
+fn confirmed(done: &[StepReport]) -> bool {
+    done.last()
+        .is_none_or(|last| last.outcome == Outcome::Applied)
+}
+
 /// A setter confirmed by reading back (§4): no effect only for an error
 /// that proves it and a read-back of the saved value.
 fn checked<T: PartialEq + Copy>(

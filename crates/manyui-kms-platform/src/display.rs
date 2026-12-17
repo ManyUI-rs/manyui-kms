@@ -360,7 +360,7 @@ impl Display {
         // legacy depth and bpp pair.
         let framebuffer = match self
             .card
-            .add_planar_framebuffer(&dumb, drm::control::FbCmd2Flags::empty())
+            .add_planar_framebuffer(&Planar(&dumb), drm::control::FbCmd2Flags::empty())
         {
             Ok(framebuffer) => framebuffer,
             Err(error) => {
@@ -732,6 +732,35 @@ impl Buffer {
             card.destroy_dumb_buffer(dumb)?;
         }
         Ok(())
+    }
+}
+
+/// A dumb buffer as ADDFB2 takes it: one plane, XRGB8888, no modifier.
+struct Planar<'a>(&'a DumbBuffer);
+
+impl drm::buffer::PlanarBuffer for Planar<'_> {
+    fn size(&self) -> (u32, u32) {
+        drm::buffer::Buffer::size(self.0)
+    }
+
+    fn format(&self) -> DrmFourcc {
+        DrmFourcc::Xrgb8888
+    }
+
+    fn modifier(&self) -> Option<drm::buffer::DrmModifier> {
+        None
+    }
+
+    fn pitches(&self) -> [u32; 4] {
+        [drm::buffer::Buffer::pitch(self.0), 0, 0, 0]
+    }
+
+    fn handles(&self) -> [Option<drm::buffer::Handle>; 4] {
+        [Some(drm::buffer::Buffer::handle(self.0)), None, None, None]
+    }
+
+    fn offsets(&self) -> [u32; 4] {
+        [0; 4]
     }
 }
 

@@ -13,7 +13,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Mutex;
 
-use rustix::termios::{LocalModes, OptionalActions, QueueSelector, Termios};
+use rustix::termios::{LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios};
 
 use crate::console::{ConsoleOps, VtMode};
 
@@ -283,8 +283,30 @@ fn same(a: &rustix::termios::Termios, b: &rustix::termios::Termios) -> bool {
         && a.output_modes == b.output_modes
         && a.control_modes == b.control_modes
         && a.local_modes == b.local_modes
-        && a.special_codes[..] == b.special_codes[..]
+        && SPECIAL
+            .iter()
+            .all(|index| a.special_codes[*index] == b.special_codes[*index])
 }
+
+/// The special characters compared; any other is not read back.
+const SPECIAL: [SpecialCodeIndex; 16] = [
+    SpecialCodeIndex::VINTR,
+    SpecialCodeIndex::VQUIT,
+    SpecialCodeIndex::VERASE,
+    SpecialCodeIndex::VKILL,
+    SpecialCodeIndex::VEOF,
+    SpecialCodeIndex::VTIME,
+    SpecialCodeIndex::VMIN,
+    SpecialCodeIndex::VSTART,
+    SpecialCodeIndex::VSTOP,
+    SpecialCodeIndex::VSUSP,
+    SpecialCodeIndex::VEOL,
+    SpecialCodeIndex::VREPRINT,
+    SpecialCodeIndex::VDISCARD,
+    SpecialCodeIndex::VWERASE,
+    SpecialCodeIndex::VLNEXT,
+    SpecialCodeIndex::VEOL2,
+];
 
 /// An error that proves nothing: no errno, classified unknown.
 fn unknown(what: &str) -> io::Error {

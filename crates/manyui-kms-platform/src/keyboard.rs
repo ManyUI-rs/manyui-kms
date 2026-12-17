@@ -57,7 +57,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use evdev::raw_stream::RawDevice;
-use evdev::{EventType, KeyCode};
+use evdev::EventType;
 use inotify::{EventMask, Inotify, WatchMask};
 use manyui_kms_core::input::{Key, LossReason, Outcome};
 use xkbcommon::xkb::{self, Keysym};
