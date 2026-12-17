@@ -217,14 +217,15 @@ impl ConsoleOps for Tty {
     }
 
     fn quiet_input(&self) -> io::Result<()> {
-        let mut saved = self.saved.lock().unwrap_or_else(|p| p.into_inner());
+        let mut saved = self
+            .saved
+            .lock()
+            .map_err(|_| unknown("termios lock poisoned"))?;
         let current = rustix::termios::tcgetattr(&self.file)?;
         let original = saved.get_or_insert_with(|| current.clone()).clone();
-        let mut quiet = original;
-        quiet.local_modes &=
-            !(LocalModes::ECHO | LocalModes::ECHONL | LocalModes::ICANON | LocalModes::ISIG);
-        rustix::termios::tcsetattr(&self.file, OptionalActions::Now, &quiet)?;
-        Ok(())
+        let mut quiet = original.clone();
+        quiet.local_modes &= !QUIET;
+        self.set_confirmed(&quiet, &current, |modes| !modes.intersects(QUIET))
     }
 
     fn flush_input(&self) -> io::Result<()> {
@@ -233,12 +234,53 @@ impl ConsoleOps for Tty {
     }
 
     fn restore_input(&self) -> io::Result<()> {
-        let saved = self.saved.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(original) = saved.as_ref() {
-            rustix::termios::tcsetattr(&self.file, OptionalActions::Now, original)?;
-        }
-        Ok(())
+        let saved = self
+            .saved
+            .lock()
+            .map_err(|_| unknown("termios lock poisoned"))?;
+        let Some(original) = saved.as_ref() else {
+            return Ok(());
+        };
+        let current = rustix::termios::tcgetattr(&self.file)?;
+        let wanted = original.local_modes;
+        self.set_confirmed(original, &current, |modes| modes == wanted)
     }
+}
+
+/// The local modes cleared while the gui holds its console.
+const QUIET: LocalModes = LocalModes::ECHO
+    .union(LocalModes::ECHONL)
+    .union(LocalModes::ICANON)
+    .union(LocalModes::ISIG);
+
+impl Tty {
+    /// `tcsetattr`, confirmed by reading back (§4): success needs the read
+    /// local modes to satisfy `done`; an error counts as no effect only
+    /// with a proving errno and the local modes read back unchanged from
+    /// `before`. Anything else is reported as an unknown outcome.
+    fn set_confirmed(
+        &self,
+        target: &rustix::termios::Termios,
+        before: &rustix::termios::Termios,
+        done: impl Fn(LocalModes) -> bool,
+    ) -> io::Result<()> {
+        let set = rustix::termios::tcsetattr(&self.file, OptionalActions::Now, target);
+        let read = rustix::termios::tcgetattr(&self.file).map(|t| t.local_modes);
+        match (set, read) {
+            (Ok(()), Ok(modes)) if done(modes) => Ok(()),
+            (Err(error), Ok(modes)) if modes == before.local_modes => {
+                // Passed on with its errno; the owner decides whether it
+                // proves no effect.
+                Err(error.into())
+            }
+            _ => Err(unknown("termios not confirmed")),
+        }
+    }
+}
+
+/// An error that proves nothing: no errno, classified unknown.
+fn unknown(what: &str) -> io::Error {
+    io::Error::other(what)
 }
 
 /// A non-negative ioctl value.
