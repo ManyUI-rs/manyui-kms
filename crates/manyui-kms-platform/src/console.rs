@@ -91,6 +91,13 @@ pub trait KeyboardSet {
     fn drain(&mut self, emit: &mut dyn FnMut(Key)) -> Result<(), LossReason>;
     /// Forgets modifier, dead-key and composition state.
     fn reset(&mut self);
+    /// Decodes from now on with exactly `tuple` (the engine's mapping,
+    /// I18N-003). On failure the previous decoding is kept and the error
+    /// returned: the host then reports the layout as not applied.
+    fn set_layout(&mut self, tuple: &crate::keyboard::XkbTuple) -> io::Result<()> {
+        let _ = tuple;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 /// DRM master, dropped while the console is away.
@@ -272,6 +279,12 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
             ));
         }
         self.console.activate(console)
+    }
+
+    /// Decodes with exactly `tuple` from now on; see
+    /// [`KeyboardSet::set_layout`].
+    pub fn set_layout(&mut self, tuple: &crate::keyboard::XkbTuple) -> io::Result<()> {
+        self.keyboards.set_layout(tuple)
     }
 
     /// Reads ready keyboards and sends each key tagged with the generation
@@ -632,6 +645,7 @@ const fn signal(number: libc::c_int) -> i16 {
 /// Commands from the host to the owner thread.
 enum Command {
     HandOff(u16, Sender<io::Result<()>>),
+    SetLayout(crate::keyboard::XkbTuple, Sender<io::Result<()>>),
     Exit(Sender<Vec<StepReport>>),
 }
 
@@ -648,6 +662,16 @@ impl OwnerHandle {
     pub fn hand_off(&self, console: u16) -> io::Result<()> {
         let (reply, answer) = mpsc::channel();
         self.command(Command::HandOff(console, reply))?;
+        answer
+            .recv()
+            .map_err(|_| io::Error::other("console owner gone"))?
+    }
+
+    /// Decodes with exactly `tuple` from now on; see
+    /// [`KeyboardSet::set_layout`].
+    pub fn set_layout(&self, tuple: crate::keyboard::XkbTuple) -> io::Result<()> {
+        let (reply, answer) = mpsc::channel();
+        self.command(Command::SetLayout(tuple, reply))?;
         answer
             .recv()
             .map_err(|_| io::Error::other("console owner gone"))?
@@ -817,6 +841,9 @@ fn run<C: ConsoleOps, K: KeyboardSet, M: MasterOps>(
             match commands.try_recv() {
                 Ok(Command::HandOff(console, reply)) => {
                     let _ = reply.send(owner.hand_off(console));
+                }
+                Ok(Command::SetLayout(tuple, reply)) => {
+                    let _ = reply.send(owner.set_layout(&tuple));
                 }
                 Ok(Command::Exit(reply)) => {
                     let _ = reply.send(owner.exit());

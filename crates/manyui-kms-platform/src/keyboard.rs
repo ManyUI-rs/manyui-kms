@@ -404,6 +404,11 @@ impl KeyboardSet for Keyboards {
     fn reset(&mut self) {
         self.decoder.reset();
     }
+
+    fn set_layout(&mut self, tuple: &XkbTuple) -> io::Result<()> {
+        self.decoder = Decoder::new(tuple)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
