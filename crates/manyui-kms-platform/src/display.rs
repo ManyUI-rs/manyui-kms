@@ -11,23 +11,49 @@
 //! drops DRM master while the console is away and takes it back on return;
 //! the next present then sets the CRTC again.
 //!
+//! Buffer lifetime. Each buffer is in exactly one role: *back* (the host
+//! may map and write it), *in flight* (a page flip to it was accepted and
+//! its completion not read) or *front* (scanned out). Only the back buffer
+//! is ever mapped, written or wiped. A buffer leaves the front only when a
+//! flip to the other one completes, or when the CRTC was restored or
+//! disabled successfully at drop.
+//!
+//! Flip correlation. drm 0.15 puts the CRTC id in the flip's user data, so
+//! an event names its CRTC and nothing more. This display therefore keeps
+//! at most one flip outstanding in the kernel, never forgets one, and is
+//! the only reader of its card's events: the one `PageFlip` event for its
+//! CRTC is the completion of that one flip. A flip outstanding when master
+//! is dropped still completes in the kernel and its event is still read;
+//! the CRTC is set again only once it was. If it never arrives within
+//! [`FLIP_TIMEOUT`], the display is quarantined: nothing more is drawn,
+//! wiped, restored or destroyed, and closing the card releases the rest.
+//!
 //! Limits, stated rather than hidden:
 //!
-//! * one output only: the first connected connector, no hotplug handling;
-//!   a connector or mode that changes makes later calls fail with the
-//!   kernel's error, and the host must treat that as a loss of the display;
+//! * one output: the connected connector its CRTC already drives (with any
+//!   clones on that CRTC), else the first connected connector on a CRTC no
+//!   other connector uses; no hotplug handling: a connector or mode that
+//!   changes makes later calls fail with the kernel's error, and the host
+//!   must treat that as a loss of the display;
+//! * legacy mode setting: the primary plane only; overlay or cursor planes
+//!   another client left enabled are not touched;
 //! * the buffers are CPU-mapped dumb buffers for public pixels; [`Display::wipe`]
 //!   zeroes them, but no claim is made about copies the driver or the
 //!   scanout hardware may keep;
 //! * a page flip accepted by the kernel is only a request; the frame counts
 //!   as presented once its completion event is read;
-//! * restoring the previous CRTC at drop is attempted, never guaranteed.
+//! * at drop, the previous CRTC state is restored, else the CRTC disabled;
+//!   only after one of them succeeded are the buffers wiped and destroyed.
+//!   The previous framebuffer id is an observation from open: it may no
+//!   longer exist, in which case the CRTC is disabled. If neither
+//!   succeeds, nothing is wiped or destroyed (quarantine).
 
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use drm::buffer::DrmFourcc;
 use drm::control::dumbbuffer::{DumbBuffer, DumbMapping};
@@ -43,6 +69,8 @@ use crate::console::MasterOps;
 const BPP: u32 = 32;
 /// Colour depth of XRGB8888, as `ADDFB` expects it.
 const DEPTH: u32 = 24;
+/// How long a flip may stay outstanding before the display is quarantined.
+pub const FLIP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The card, shared by the display and its master handle.
 #[derive(Clone)]
@@ -113,16 +141,25 @@ impl MasterOps for Master {
 /// One DRM output with two buffers.
 pub struct Display {
     card: Card,
-    connector: connector::Handle,
+    /// The connectors the CRTC drives: the chosen one and its clones.
+    connectors: Vec<connector::Handle>,
     crtc: crtc::Handle,
     mode: Mode,
     width: u32,
     height: u32,
     buffers: [Buffer; 2],
-    /// Index of the buffer to draw into.
+    /// Index of the buffer to draw into; the other one is front or in
+    /// flight.
     back: usize,
-    /// A page flip was requested and its completion not yet read.
+    /// A page flip to the back buffer was accepted and its completion not
+    /// yet read: the back buffer is in flight and may not be touched.
     pending: bool,
+    /// Since when `pending` was set.
+    pending_since: Option<Instant>,
+    /// Our buffer `1 - back` is scanned out (set after the first present).
+    showing: bool,
+    /// A flip never completed, or a restoration failed: nothing more.
+    quarantined: bool,
     /// The next present must set the CRTC (first frame, master regained).
     regained: Arc<AtomicBool>,
     saved: Saved,
@@ -144,24 +181,41 @@ impl Display {
         let card = Card(Arc::new(card));
         card.acquire_master_lock()?;
         let resources = card.resource_handles()?;
-        let mut chosen = None;
+        // Every connector, with the CRTC it is on now.
+        let mut all = Vec::new();
         for handle in resources.connectors() {
             let info = card.get_connector(*handle, false)?;
-            if info.state() == connector::State::Connected && !info.modes().is_empty() {
-                chosen = Some(info);
-                break;
-            }
+            let on = info
+                .current_encoder()
+                .and_then(|encoder| card.get_encoder(encoder).ok())
+                .and_then(|encoder| encoder.crtc());
+            all.push((info, on));
         }
-        let connector = chosen.ok_or_else(|| not_found("no connected output"))?;
-        let current = connector
-            .current_encoder()
-            .and_then(|encoder| card.get_encoder(encoder).ok())
-            .and_then(|encoder| encoder.crtc());
+        let usable = |info: &connector::Info| {
+            info.state() == connector::State::Connected && !info.modes().is_empty()
+        };
+        // A connected connector already lit, else the first connected one.
+        let index = all
+            .iter()
+            .position(|(info, on)| usable(info) && on.is_some())
+            .or_else(|| all.iter().position(|(info, _)| usable(info)))
+            .ok_or_else(|| not_found("no connected output"))?;
+        let (connector, current) = &all[index];
         let mut possible = Vec::new();
         for encoder in connector.encoders() {
             possible.extend(resources.filter_crtcs(card.get_encoder(*encoder)?.possible_crtcs()));
         }
-        let crtc = pick_crtc(current, &possible).ok_or_else(|| not_found("no usable CRTC"))?;
+        let used: Vec<crtc::Handle> = all.iter().filter_map(|(_, on)| *on).collect();
+        let crtc = pick_crtc(*current, &possible, &used)
+            .ok_or_else(|| not_found("no CRTC free for this output"))?;
+        // The CRTC keeps driving the clones it already drove.
+        let mut connectors = vec![connector.handle()];
+        connectors.extend(
+            all.iter()
+                .filter(|(info, on)| *on == Some(crtc) && info.handle() != connector.handle())
+                .map(|(info, _)| info.handle()),
+        );
+        let connector = connector.clone();
         let info = card.get_crtc(crtc)?;
         let preferred: Vec<bool> = connector
             .modes()
@@ -183,7 +237,7 @@ impl Display {
         };
         let mut display = Self {
             card,
-            connector: connector.handle(),
+            connectors,
             crtc,
             mode,
             width,
@@ -191,14 +245,20 @@ impl Display {
             buffers: [Buffer::empty(), Buffer::empty()],
             back: 0,
             pending: false,
+            pending_since: None,
+            showing: false,
+            quarantined: false,
             regained: Arc::new(AtomicBool::new(true)),
             saved,
         };
-        // On error, Drop destroys what was made and restores the CRTC.
+        // On error, Drop destroys what was made: nothing was shown yet.
         for index in 0..2 {
             display.buffers[index] = display.allocate()?;
         }
-        display.wipe()?;
+        // Fresh buffers: neither is front nor in flight yet.
+        for buffer in &mut display.buffers {
+            buffer.zero(&display.card)?;
+        }
         Ok(display)
     }
 
@@ -248,6 +308,13 @@ impl Display {
     ///
     /// The mapping failed.
     pub fn back(&mut self) -> io::Result<Frame<'_>> {
+        self.usable()?;
+        if self.pending {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "the back buffer is in flight",
+            ));
+        }
         let (width, height) = (self.width, self.height);
         let card = self.card.clone();
         let dumb = self.buffers[self.back]
@@ -276,6 +343,7 @@ impl Display {
     /// example `EACCES` while master is dropped: the host then waits for
     /// the console's return.
     pub fn present(&mut self) -> io::Result<()> {
+        self.usable()?;
         if self.pending {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -286,20 +354,24 @@ impl Display {
             .framebuffer
             .ok_or_else(|| io::Error::other("buffer released"))?;
         if self.regained.load(SeqCst) {
+            // A full mode set replaces the scanout at once: the previous
+            // front is retired when this returns.
             self.card.set_crtc(
                 self.crtc,
                 Some(framebuffer),
                 (0, 0),
-                &[self.connector],
+                &self.connectors,
                 Some(self.mode),
             )?;
             self.regained.store(false, SeqCst);
+            self.showing = true;
             self.back ^= 1;
             return Ok(());
         }
         self.card
             .page_flip(self.crtc, framebuffer, PageFlipFlags::EVENT, None)?;
         self.pending = true;
+        self.pending_since = Some(Instant::now());
         Ok(())
     }
 
@@ -321,6 +393,15 @@ impl Display {
     ///
     /// Reading the events failed.
     pub fn complete(&mut self) -> io::Result<bool> {
+        self.usable()?;
+        if self.pending
+            && self
+                .pending_since
+                .is_some_and(|since| since.elapsed() > FLIP_TIMEOUT)
+        {
+            self.quarantined = true;
+            return Err(io::Error::other("a page flip never completed"));
+        }
         let events = match self.card.receive_events() {
             Ok(events) => events,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
@@ -335,7 +416,11 @@ impl Display {
             }
         }
         if done {
+            // The flipped-to buffer is front; the previous front is retired
+            // and becomes the back buffer.
             self.pending = false;
+            self.pending_since = None;
+            self.showing = true;
             self.back ^= 1;
         }
         Ok(done)
@@ -349,46 +434,90 @@ impl Display {
         }
     }
 
-    /// Forgets a pending flip whose completion will never be read, after
-    /// master was dropped: the host redraws once the console is back.
-    pub fn forget_pending(&mut self) {
-        self.pending = false;
+    /// Whether nothing more may be done: a flip never completed or the
+    /// display could not be given back.
+    pub const fn quarantined(&self) -> bool {
+        self.quarantined
     }
 
-    /// Zeroes both buffers.
+    fn usable(&self) -> io::Result<()> {
+        if self.quarantined {
+            return Err(io::Error::other("display quarantined"));
+        }
+        Ok(())
+    }
+
+    /// Zeroes the back buffer, never the front or one in flight.
     ///
     /// # Errors
     ///
-    /// A buffer could not be mapped; the others are still zeroed.
+    /// A flip is pending, the display is quarantined or the mapping failed.
     pub fn wipe(&mut self) -> io::Result<()> {
+        self.usable()?;
+        if self.pending {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "the back buffer is in flight",
+            ));
+        }
         let card = self.card.clone();
-        let mut result = Ok(());
-        for buffer in &mut self.buffers {
-            if let Some(dumb) = buffer.dumb.as_mut() {
-                match card.map_dumb_buffer(dumb) {
-                    Ok(mut mapping) => mapping.fill(0),
-                    Err(error) => result = Err(error),
+        self.buffers[self.back].zero(&card)
+    }
+
+    /// Waits for an outstanding flip's completion, at most until
+    /// [`FLIP_TIMEOUT`] after it was submitted; quarantines otherwise.
+    fn settle(&mut self) -> io::Result<()> {
+        while self.pending {
+            let fd = self.card.as_fd();
+            let mut fds = [rustix::event::PollFd::new(
+                &fd,
+                rustix::event::PollFlags::IN,
+            )];
+            let wait = rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            match rustix::event::poll(&mut fds, Some(&wait)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(error) => {
+                    self.quarantined = true;
+                    return Err(error.into());
                 }
             }
+            self.complete()?;
         }
-        result
+        Ok(())
     }
 }
 
 impl Drop for Display {
     fn drop(&mut self) {
-        let _ = self.wipe();
-        // Attempted, never guaranteed: master may be gone, or the previous
-        // framebuffer may no longer exist.
-        let _ = self.card.set_crtc(
-            self.crtc,
-            self.saved.framebuffer,
-            self.saved.position,
-            &[self.connector],
-            self.saved.mode,
-        );
+        // No flip may be outstanding while the scanout is changed.
+        if self.settle().is_err() || self.quarantined {
+            return;
+        }
+        if self.showing {
+            // The previous state, else the CRTC off; only then is none of
+            // our buffers scanned out.
+            let restored = self
+                .card
+                .set_crtc(
+                    self.crtc,
+                    self.saved.framebuffer,
+                    self.saved.position,
+                    &self.connectors,
+                    self.saved.mode,
+                )
+                .or_else(|_| self.card.set_crtc(self.crtc, None, (0, 0), &[], None));
+            if restored.is_err() {
+                self.quarantined = true;
+                return;
+            }
+        }
+        let card = self.card.clone();
         for buffer in &mut self.buffers {
-            std::mem::replace(buffer, Buffer::empty()).destroy(&self.card);
+            let _ = buffer.zero(&card);
+            std::mem::replace(buffer, Buffer::empty()).destroy(&card);
         }
     }
 }
@@ -399,6 +528,15 @@ impl Buffer {
             dumb: None,
             framebuffer: None,
         }
+    }
+
+    /// Zeroes this buffer through a fresh mapping. Only for a buffer that
+    /// is neither front nor in flight.
+    fn zero(&mut self, card: &Card) -> io::Result<()> {
+        if let Some(dumb) = self.dumb.as_mut() {
+            card.map_dumb_buffer(dumb)?.fill(0);
+        }
+        Ok(())
     }
 
     fn destroy(self, card: &Card) {
@@ -421,9 +559,9 @@ fn not_found(what: &str) -> io::Error {
 }
 
 /// The CRTC to use: the one already driving the connector, else the first
-/// the connector's encoders can drive.
-fn pick_crtc<T: Copy + PartialEq>(current: Option<T>, possible: &[T]) -> Option<T> {
-    current.or_else(|| possible.first().copied())
+/// the connector's encoders can drive that no other connector is on.
+fn pick_crtc<T: Copy + PartialEq>(current: Option<T>, possible: &[T], used: &[T]) -> Option<T> {
+    current.or_else(|| possible.iter().copied().find(|crtc| !used.contains(crtc)))
 }
 
 /// Which of the connector's modes to set when its CRTC has none: the
@@ -453,9 +591,15 @@ mod tests {
 
     #[test]
     fn the_crtc_driving_the_connector_is_kept() {
-        assert_eq!(pick_crtc(Some(7), &[3, 4]), Some(7));
-        assert_eq!(pick_crtc(None, &[3, 4]), Some(3));
-        assert_eq!(pick_crtc::<u32>(None, &[]), None);
+        assert_eq!(pick_crtc(Some(7), &[3, 4], &[7]), Some(7));
+        assert_eq!(pick_crtc(None, &[3, 4], &[]), Some(3));
+        assert_eq!(
+            pick_crtc(None, &[3, 4], &[3]),
+            Some(4),
+            "3 drives another output"
+        );
+        assert_eq!(pick_crtc(None, &[3], &[3]), None);
+        assert_eq!(pick_crtc::<u32>(None, &[], &[]), None);
     }
 
     #[test]
