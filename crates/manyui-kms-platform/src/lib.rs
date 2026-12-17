@@ -17,7 +17,7 @@
 pub mod console;
 pub mod display;
 pub mod keyboard;
-mod sys;
+pub mod sys;
 
 pub use manyui_kms_core::input::{
     Event, Generation, InputWord, Key, LossReason, Outcome, SendEnd, Stage, State, Step, StepReport,
