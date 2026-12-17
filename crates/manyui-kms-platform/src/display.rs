@@ -7,12 +7,16 @@
 //! CRTC synchronously; later frames are page flips whose completion
 //! [`Display::complete`] reads from the card's events.
 //!
-//! [`Display::master`] gives the console owner a [`Master`] handle: the
-//! owner takes DRM master in its acquisition, drops it while the console
+//! [`Display::master`] gives the console owner a [`Master`] handle that
+//! shares the display's quarantine: once the display is quarantined, master
+//! is neither taken nor dropped through it (an error the owner classifies
+//! as unknown). The owner takes DRM master in its acquisition, drops it while the console
 //! is away and takes it back on return; the next present then sets the
 //! CRTC again. The display does not take master at open. One lock
 //! serialises master changes with every mapping, mode set, flip and event
-//! read, so master never changes in the middle of one; a flip already
+//! read, so master never changes in the middle of one. A [`Frame`] holds
+//! that lock while mapped: the host drops each frame before it calls into
+//! the console owner, or the owner's release would wait for it; a flip already
 //! accepted still completes in the kernel and is read as usual.
 //!
 //! Buffer lifetime. Each buffer is in exactly one role: *back* (the host
@@ -83,16 +87,33 @@ pub const FLIP_TIMEOUT: Duration = Duration::from_secs(1);
 /// The card, shared by the display and its master handle. Every operation
 /// on it (mapping, mode set, flip, event read, master set or drop) holds
 /// `lock`, so the console owner never drops master in the middle of one.
+///
+/// `invalid` is the quarantine of the whole context, shared with the master
+/// handle: once set, no mapping, mode set, flip, event read, restoration,
+/// destruction or master change is attempted again through this card.
 #[derive(Clone)]
-struct Card(Arc<File>, Arc<Mutex<()>>);
+struct Card(Arc<File>, Arc<Mutex<()>>, Arc<AtomicBool>);
 
 impl Card {
-    /// Serialises one operation on the card. A poisoned lock still
-    /// serialises: the guard is taken from the poison.
-    fn hold(&self) -> MutexGuard<'_, ()> {
-        self.1
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Serialises one operation on the card. Refused once the context is
+    /// quarantined, and a lock poisoned by a panic during an operation
+    /// quarantines it: that operation's outcome is unknown.
+    fn hold(&self) -> io::Result<MutexGuard<'_, ()>> {
+        if self.invalid() {
+            return Err(io::Error::other("display quarantined"));
+        }
+        self.1.lock().map_err(|_| {
+            self.invalidate();
+            io::Error::other("display quarantined after a panic")
+        })
+    }
+
+    fn invalid(&self) -> bool {
+        self.2.load(SeqCst)
+    }
+
+    fn invalidate(&self) {
+        self.2.store(true, SeqCst);
     }
 }
 
@@ -150,14 +171,14 @@ pub struct Master {
 
 impl MasterOps for Master {
     fn acquire(&self) -> io::Result<()> {
-        let _hold = self.card.hold();
+        let _hold = self.card.hold()?;
         self.card.acquire_master_lock()?;
         self.regained.store(true, SeqCst);
         Ok(())
     }
 
     fn release(&self) -> io::Result<()> {
-        let _hold = self.card.hold();
+        let _hold = self.card.hold()?;
         self.card.release_master_lock()
     }
 }
@@ -182,9 +203,6 @@ pub struct Display {
     pending_since: Option<Instant>,
     /// Our buffer `1 - back` is scanned out (set after the first present).
     showing: bool,
-    /// A flip never completed, an outcome is unknown, or a restoration
-    /// failed: nothing more is drawn, wiped, restored or destroyed.
-    quarantined: bool,
     /// The teardown ran (by `close` or at drop).
     closed: bool,
     /// The next present must set the CRTC (first frame, master regained).
@@ -195,6 +213,12 @@ pub struct Display {
 impl Display {
     /// Opens the card at `path` (for example `/dev/dri/card0`) on a new
     /// descriptor of its own and prepares one connected output.
+    ///
+    /// Opening a primary node may make this descriptor DRM master at once
+    /// when the card has none (Linux `drm_master_open`). Nothing is shown
+    /// before the console owner's acquisition sets master explicitly and
+    /// the first present; a failure of `open` closes the descriptor, which
+    /// drops that implicit master.
     ///
     /// The descriptor is opened here, read-write, `O_CLOEXEC` and
     /// non-blocking, never duplicated, never handed out for reading (see
@@ -218,7 +242,11 @@ impl Display {
         // Master is not taken here: the console owner takes it in its
         // acquisition, after its console is in graphics mode. Reading
         // resources and allocating dumb buffers need no master.
-        let card = Card(Arc::new(card), Arc::new(Mutex::new(())));
+        let card = Card(
+            Arc::new(card),
+            Arc::new(Mutex::new(())),
+            Arc::new(AtomicBool::new(false)),
+        );
         // Nothing queued before this display existed is taken as its own.
         loop {
             match card.receive_events() {
@@ -296,7 +324,6 @@ impl Display {
             pending: false,
             pending_since: None,
             showing: false,
-            quarantined: false,
             closed: false,
             regained: Arc::new(AtomicBool::new(true)),
             saved,
@@ -306,17 +333,23 @@ impl Display {
         for index in 0..2 {
             display.buffers[index] = display.allocate()?;
         }
-        // Fresh buffers: neither is front nor in flight yet.
+        // Fresh buffers: neither is front nor in flight yet. A zeroing that
+        // fails leaves a mapping of unknown outcome: quarantine.
         for buffer in &mut display.buffers {
-            buffer.zero(&display.card)?;
+            buffer
+                .zero(&display.card)
+                .inspect_err(|_| display.card.invalidate())?;
         }
         Ok(display)
     }
 
     fn allocate(&mut self) -> io::Result<Buffer> {
-        let mut dumb =
-            self.card
-                .create_dumb_buffer((self.width, self.height), DrmFourcc::Xrgb8888, BPP)?;
+        // An allocation that fails has an unknown outcome: a buffer may
+        // exist that this display cannot name.
+        let mut dumb = self
+            .card
+            .create_dumb_buffer((self.width, self.height), DrmFourcc::Xrgb8888, BPP)
+            .inspect_err(|_| self.card.invalidate())?;
         // ADDFB2 with the buffer's explicit fourcc (XRGB8888), not the
         // legacy depth and bpp pair.
         let framebuffer = match self
@@ -327,8 +360,8 @@ impl Display {
             Err(error) => {
                 // A refusal before any effect leaves only the dumb buffer;
                 // anything else may have made a framebuffer of it.
-                if !no_effect(&error) || self.card.destroy_dumb_buffer(dumb).is_err() {
-                    self.quarantined = true;
+                if !refused_before_handler(&error) || self.card.destroy_dumb_buffer(dumb).is_err() {
+                    self.card.invalidate();
                 }
                 return Err(error);
             }
@@ -342,15 +375,23 @@ impl Display {
             dumb: Some(dumb),
             framebuffer: Some(framebuffer),
         };
-        let error = match checked {
-            Ok(true) => return Ok(buffer),
-            Ok(false) => io::Error::other("the driver's buffer is smaller than its mode"),
-            Err(error) => error,
-        };
-        if buffer.destroy(&self.card).is_err() {
-            self.quarantined = true;
+        match checked {
+            Ok(true) => Ok(buffer),
+            Ok(false) => {
+                // Mapped and unmapped cleanly: the buffer is ours to destroy.
+                if buffer.destroy(&self.card).is_err() {
+                    self.card.invalidate();
+                }
+                Err(io::Error::other(
+                    "the driver's buffer is smaller than its mode",
+                ))
+            }
+            Err(error) => {
+                // A mapping of unknown outcome: nothing is destroyed.
+                self.card.invalidate();
+                Err(error)
+            }
         }
-        Err(error)
     }
 
     /// The output's size in pixels.
@@ -373,7 +414,7 @@ impl Display {
         }
         let (width, height) = (self.width, self.height);
         let card = &self.card;
-        let hold = card.hold();
+        let hold = card.hold()?;
         let dumb = self.buffers[self.back]
             .dumb
             .as_mut()
@@ -412,7 +453,7 @@ impl Display {
             .framebuffer
             .ok_or_else(|| io::Error::other("buffer released"))?;
         let card = self.card.clone();
-        let _hold = card.hold();
+        let _hold = card.hold()?;
         if self.regained.load(SeqCst) {
             // A full mode set replaces the scanout at once: the previous
             // front is retired when this returns. A refusal proved to have
@@ -425,8 +466,8 @@ impl Display {
                 &self.connectors,
                 Some(self.mode),
             ) {
-                if !no_effect(&error) {
-                    self.quarantined = true;
+                if !refused_before_handler(&error) {
+                    self.card.invalidate();
                 }
                 return Err(error);
             }
@@ -444,11 +485,11 @@ impl Display {
             .card
             .page_flip(self.crtc, framebuffer, PageFlipFlags::EVENT, None)
         {
-            if no_effect(&error) {
+            if refused_before_handler(&error) || error.raw_os_error() == Some(libc::EBUSY) {
                 self.pending = false;
                 self.pending_since = None;
             } else {
-                self.quarantined = true;
+                self.card.invalidate();
             }
             return Err(error);
         }
@@ -460,11 +501,27 @@ impl Display {
         self.pending
     }
 
-    /// The card's descriptor, only to poll for readability before
-    /// [`Display::complete`]. Reading events from it elsewhere would break
-    /// the correlation of flips: the host must not.
-    pub fn fd(&self) -> BorrowedFd<'_> {
-        self.card.as_fd()
+    /// Waits at most `timeout` for the card's events to be readable; then
+    /// [`Display::complete`] reads them. The descriptor itself is never
+    /// handed out.
+    ///
+    /// # Errors
+    ///
+    /// The poll failed.
+    pub fn poll(&self, timeout: Duration) -> io::Result<bool> {
+        let fd = self.card.as_fd();
+        let mut fds = [rustix::event::PollFd::new(
+            &fd,
+            rustix::event::PollFlags::IN,
+        )];
+        let wait = rustix::event::Timespec {
+            tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(timeout.subsec_nanos()),
+        };
+        match rustix::event::poll(&mut fds, Some(&wait)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => Ok(!fds[0].revents().is_empty()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Reads the card's events. `true` once the pending flip completed;
@@ -480,11 +537,11 @@ impl Display {
                 .pending_since
                 .is_some_and(|since| since.elapsed() > FLIP_TIMEOUT)
         {
-            self.quarantined = true;
+            self.card.invalidate();
             return Err(io::Error::other("a page flip never completed"));
         }
         let card = self.card.clone();
-        let _hold = card.hold();
+        let _hold = card.hold()?;
         let events = match card.receive_events() {
             Ok(events) => events,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
@@ -506,7 +563,7 @@ impl Display {
             (0, _) => false,
             (1, true) => true,
             _ => {
-                self.quarantined = true;
+                self.card.invalidate();
                 return Err(io::Error::other("a page flip event that is not ours"));
             }
         };
@@ -531,12 +588,12 @@ impl Display {
 
     /// Whether nothing more may be done: a flip never completed or the
     /// display could not be given back.
-    pub const fn quarantined(&self) -> bool {
-        self.quarantined
+    pub fn quarantined(&self) -> bool {
+        self.card.invalid()
     }
 
     fn usable(&self) -> io::Result<()> {
-        if self.quarantined {
+        if self.card.invalid() {
             return Err(io::Error::other("display quarantined"));
         }
         Ok(())
@@ -556,7 +613,7 @@ impl Display {
             ));
         }
         let card = self.card.clone();
-        let _hold = card.hold();
+        let _hold = card.hold()?;
         self.buffers[self.back].zero(&card)
     }
 
@@ -564,21 +621,9 @@ impl Display {
     /// [`FLIP_TIMEOUT`] after it was submitted; quarantines otherwise.
     fn settle(&mut self) -> io::Result<()> {
         while self.pending {
-            let fd = self.card.as_fd();
-            let mut fds = [rustix::event::PollFd::new(
-                &fd,
-                rustix::event::PollFlags::IN,
-            )];
-            let wait = rustix::event::Timespec {
-                tv_sec: 0,
-                tv_nsec: 10_000_000,
-            };
-            match rustix::event::poll(&mut fds, Some(&wait)) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                Err(error) => {
-                    self.quarantined = true;
-                    return Err(error.into());
-                }
+            if let Err(error) = self.poll(Duration::from_millis(10)) {
+                self.card.invalidate();
+                return Err(error);
             }
             self.complete()?;
         }
@@ -612,7 +657,7 @@ impl Display {
         self.usable()?;
         self.settle()?;
         let card = self.card.clone();
-        let _hold = card.hold();
+        let _hold = card.hold()?;
         if self.showing {
             let restored = card.set_crtc(
                 self.crtc,
@@ -623,13 +668,13 @@ impl Display {
             );
             let off = match restored {
                 Ok(()) => Ok(()),
-                Err(error) if no_effect(&error) => {
+                Err(error) if refused_before_handler(&error) => {
                     card.set_crtc(self.crtc, None, (0, 0), &[], None)
                 }
                 Err(error) => Err(error),
             };
             if let Err(error) = off {
-                self.quarantined = true;
+                self.card.invalidate();
                 return Err(error);
             }
             self.showing = false;
@@ -639,7 +684,7 @@ impl Display {
             let mut buffer = buffer;
             let zeroed = buffer.zero(&card);
             if let Err(error) = zeroed.and_then(|()| buffer.destroy(&card)) {
-                self.quarantined = true;
+                self.card.invalidate();
                 return Err(error);
             }
         }
@@ -689,16 +734,15 @@ fn pitch_of(dumb: &DumbBuffer) -> usize {
     usize::try_from(dumb.pitch()).unwrap_or(usize::MAX)
 }
 
-/// Whether the kernel refused before any effect. To be qualified on the
-/// pinned kernel per ioctl: `EINVAL` (an argument checked first), `EACCES`
-/// and `EPERM` (not master), `EBUSY` (a flip already queued) and `ENOENT`
-/// (an object id that does not exist). Anything else is an unknown
-/// outcome.
-fn no_effect(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::EINVAL | libc::EACCES | libc::EPERM | libc::EBUSY | libc::ENOENT)
-    )
+/// Whether the kernel refused the ioctl before its handler ran: `drm_ioctl`
+/// checks the caller's rights (`DRM_MASTER`, authentication) and returns
+/// `EACCES` or `EPERM` before calling the handler (Linux v6.12
+/// `drm_ioctl_permit`). Every other error, `EINVAL` included, is taken as
+/// an unknown outcome. A page flip also counts `EBUSY` (a flip already
+/// queued on the CRTC) as no effect; both are to be qualified on the pinned
+/// kernel and driver.
+fn refused_before_handler(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM))
 }
 
 fn not_found(what: &str) -> io::Error {
