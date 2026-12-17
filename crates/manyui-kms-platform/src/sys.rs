@@ -225,7 +225,7 @@ impl ConsoleOps for Tty {
         let original = saved.get_or_insert_with(|| current.clone()).clone();
         let mut quiet = original.clone();
         quiet.local_modes &= !QUIET;
-        self.set_confirmed(&quiet, &current, |modes| !modes.intersects(QUIET))
+        self.set_confirmed(&quiet, &current)
     }
 
     fn flush_input(&self) -> io::Result<()> {
@@ -242,8 +242,7 @@ impl ConsoleOps for Tty {
             return Ok(());
         };
         let current = rustix::termios::tcgetattr(&self.file)?;
-        let wanted = original.local_modes;
-        self.set_confirmed(original, &current, |modes| modes == wanted)
+        self.set_confirmed(original, &current)
     }
 }
 
@@ -254,21 +253,21 @@ const QUIET: LocalModes = LocalModes::ECHO
     .union(LocalModes::ISIG);
 
 impl Tty {
-    /// `tcsetattr`, confirmed by reading back (§4): success needs the read
-    /// local modes to satisfy `done`; an error counts as no effect only
-    /// with a proving errno and the local modes read back unchanged from
+    /// `tcsetattr`, confirmed by reading back (§4): success needs every
+    /// mode field read back (input, output, control, local, and the
+    /// special characters) equal to `target`; an error counts as no effect
+    /// only with a proving errno and every field read back equal to
     /// `before`. Anything else is reported as an unknown outcome.
     fn set_confirmed(
         &self,
         target: &rustix::termios::Termios,
         before: &rustix::termios::Termios,
-        done: impl Fn(LocalModes) -> bool,
     ) -> io::Result<()> {
         let set = rustix::termios::tcsetattr(&self.file, OptionalActions::Now, target);
-        let read = rustix::termios::tcgetattr(&self.file).map(|t| t.local_modes);
+        let read = rustix::termios::tcgetattr(&self.file);
         match (set, read) {
-            (Ok(()), Ok(modes)) if done(modes) => Ok(()),
-            (Err(error), Ok(modes)) if modes == before.local_modes => {
+            (Ok(()), Ok(read)) if same(&read, target) => Ok(()),
+            (Err(error), Ok(read)) if same(&read, before) => {
                 // Passed on with its errno; the owner decides whether it
                 // proves no effect.
                 Err(error.into())
@@ -276,6 +275,15 @@ impl Tty {
             _ => Err(unknown("termios not confirmed")),
         }
     }
+}
+
+/// Whether two termios agree on every field `tcsetattr` sets.
+fn same(a: &rustix::termios::Termios, b: &rustix::termios::Termios) -> bool {
+    a.input_modes == b.input_modes
+        && a.output_modes == b.output_modes
+        && a.control_modes == b.control_modes
+        && a.local_modes == b.local_modes
+        && a.special_codes[..] == b.special_codes[..]
 }
 
 /// An error that proves nothing: no errno, classified unknown.

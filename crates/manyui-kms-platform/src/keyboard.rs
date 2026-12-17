@@ -471,11 +471,19 @@ impl KeyboardSet for Keyboards {
                 });
             }
         }
-        // A node created between the listing and now is in the watch's
-        // queue: admitted (grabbed, then drained) before input opens. The
-        // guarantee: every node present when grab_all returns was listed or
-        // reported by the watch, and is grabbed or not a keyboard; a node
-        // created later is grabbed before any of its events is decoded.
+        // Nodes created between the listing and now are admitted (grabbed,
+        // then drained) before input opens. What this guarantees, and what
+        // it does not:
+        // * every key the gui decodes comes from a device it grabbed, and
+        //   no event queued before that grab is decoded;
+        // * a node created after the watch's queue was last read is grabbed
+        //   when the watch reports it, later; until then that keyboard is
+        //   not the gui's. Its keys still reach no console, a getty or a
+        //   shell while the gui holds its console: K_OFF turns every
+        //   keyboard off for the console beneath, grabbed or not, and no
+        //   other process reads input devices on the medium (a property of
+        //   the NixOS integration, checked there). Physical exclusivity of
+        //   a new device in that window is not claimed.
         if self.hotplug().is_err() {
             return Err(GrabFailure {
                 error: io::Error::other("a keyboard may have been missed"),
