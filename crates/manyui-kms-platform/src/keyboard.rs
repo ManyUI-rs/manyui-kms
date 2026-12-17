@@ -98,6 +98,11 @@ pub struct Decoder {
 // whole Decoder to another thread (the console owner's) therefore moves every
 // reference together, and nothing touches them from two threads. Decoder is
 // still not Sync.
+//
+// This holds only while no reference leaves the Decoder: deriving or writing
+// Clone (xkb::State's Clone shares the same xkb_state), exposing the keymap
+// or the state, or calling State::get_keymap outside it voids this impl.
+// Any such change needs this reasoning reviewed again.
 #[allow(unsafe_code)]
 unsafe impl Send for Decoder {}
 
