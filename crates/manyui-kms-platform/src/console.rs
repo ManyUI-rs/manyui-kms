@@ -450,7 +450,10 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
                 Err(_) => Outcome::Unknown,
             };
             let mut done = vec![report(Step::InputFlush, flush)];
-            done.extend(self.restore(true));
+            // An unknown flush stops the exit there: nothing more changes.
+            if flush == Outcome::Applied {
+                done.extend(self.restore(true));
+            }
             done
         };
         self.phase = Phase::Exited;
@@ -705,13 +708,19 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
         self.keyboards.reset();
     }
 
-    /// Restores, in reverse order of acquisition, what is applied. Every
-    /// restoration is attempted and reported, independently.
+    /// Restores, in reverse order of acquisition, what is applied, and
+    /// stops at the first restoration that is not confirmed: the state is
+    /// then unknown, nothing after it is touched (the console mode is not
+    /// changed with input uncontrolled), and what was not attempted stays
+    /// recorded as applied.
     fn restore(&mut self, all: bool) -> Vec<StepReport> {
         let mut done = Vec::new();
         if self.saved.grabbed {
             self.saved.grabbed = false;
             done.push(report(Step::Grab, self.keyboards.release_all()));
+            if !confirmed(&done) {
+                return done;
+            }
         }
         if let Some(saved) = self.saved.keyboard.take() {
             let console = &self.console;
@@ -722,6 +731,9 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
                 || console.keyboard_mode(),
             );
             done.push(report(Step::KeyboardMode, outcome));
+            if !confirmed(&done) {
+                return done;
+            }
         }
         if self.saved.master {
             self.saved.master = false;
@@ -730,6 +742,9 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
                 Err(_) => Outcome::Unknown,
             };
             done.push(report(Step::DrmMaster, outcome));
+            if !confirmed(&done) {
+                return done;
+            }
         }
         if let Some(saved) = self.saved.display.take() {
             let console = &self.console;
@@ -740,6 +755,9 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
                 || console.display_mode(),
             );
             done.push(report(Step::DisplayMode, outcome));
+            if !confirmed(&done) {
+                return done;
+            }
         }
         if all {
             if let Some(saved) = self.saved.vt {
@@ -755,6 +773,9 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
                     self.saved.vt = None;
                 }
                 done.push(report(Step::VtProcess, outcome));
+                if !confirmed(&done) {
+                    return done;
+                }
             }
             if self.saved.termios {
                 self.saved.termios = false;
@@ -763,6 +784,9 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
                     Err(_) => Outcome::Unknown,
                 };
                 done.push(report(Step::Termios, outcome));
+                if !confirmed(&done) {
+                    return done;
+                }
             }
         }
         done

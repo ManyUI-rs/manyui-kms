@@ -422,11 +422,17 @@ fn is_event_node(path: &Path) -> bool {
         .is_some_and(|name| name.starts_with("event"))
 }
 
+/// Whether the device can type: it reports key events with any code below
+/// `BTN_MISC` (0x100), the range of keyboard keys. A split keyboard, a
+/// keypad or a device with only some letters is admitted; a mouse or a
+/// touchpad, which report only `BTN_*` codes, is not. Devices such as a
+/// power button are admitted too and grabbed: fail closed, at the cost of
+/// that button doing nothing while the gui holds its console.
 fn is_keyboard(device: &RawDevice) -> bool {
     device.supported_events().contains(EventType::KEY)
         && device
             .supported_keys()
-            .is_some_and(|keys| keys.contains(KeyCode::KEY_A) && keys.contains(KeyCode::KEY_ENTER))
+            .is_some_and(|keys| keys.iter().any(|key| key.code() < 0x100))
 }
 
 impl KeyboardSet for Keyboards {
@@ -464,6 +470,18 @@ impl KeyboardSet for Keyboards {
                     at_grab,
                 });
             }
+        }
+        // A node created between the listing and now is in the watch's
+        // queue: admitted (grabbed, then drained) before input opens. The
+        // guarantee: every node present when grab_all returns was listed or
+        // reported by the watch, and is grabbed or not a keyboard; a node
+        // created later is grabbed before any of its events is decoded.
+        if self.hotplug().is_err() {
+            return Err(GrabFailure {
+                error: io::Error::other("a keyboard may have been missed"),
+                grabbed: self.keyboards.len(),
+                at_grab: false,
+            });
         }
         self.decoder.reset();
         Ok(())

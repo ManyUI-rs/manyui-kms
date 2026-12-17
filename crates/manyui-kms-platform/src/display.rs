@@ -102,10 +102,16 @@ impl Card {
         if self.invalid() {
             return Err(io::Error::other("display quarantined"));
         }
-        self.1.lock().map_err(|_| {
+        let guard = self.1.lock().map_err(|_| {
             self.invalidate();
             io::Error::other("display quarantined after a panic")
-        })
+        })?;
+        // Checked again under the lock: an operation that held it may have
+        // quarantined the card while this caller waited.
+        if self.invalid() {
+            return Err(io::Error::other("display quarantined"));
+        }
+        Ok(guard)
     }
 
     fn invalid(&self) -> bool {
