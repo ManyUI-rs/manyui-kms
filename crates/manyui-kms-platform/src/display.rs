@@ -198,6 +198,8 @@ pub struct Display {
     mode: Mode,
     width: u32,
     height: u32,
+    /// The chosen connector's physical size in millimetres, when known.
+    physical_mm: Option<(u32, u32)>,
     buffers: [Buffer; 2],
     /// Index of the buffer to draw into; the other one is front or in
     /// flight.
@@ -313,6 +315,7 @@ impl Display {
         };
         let (width, height) = mode.size();
         let (width, height) = (u32::from(width), u32::from(height));
+        let physical_mm = physical(connector.size());
         let saved = Saved {
             framebuffer: info.framebuffer(),
             position: info.position(),
@@ -325,6 +328,7 @@ impl Display {
             mode,
             width,
             height,
+            physical_mm,
             buffers: [Buffer::empty(), Buffer::empty()],
             back: 0,
             pending: false,
@@ -403,6 +407,14 @@ impl Display {
     /// The output's size in pixels.
     pub const fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// The chosen connector's physical size in millimetres (width, height),
+    /// as the driver reports it at open (from EDID); `None` when it reports
+    /// none or a zero dimension, as virtual displays do (QEMU). Read once:
+    /// no hotplug handling, as for the mode.
+    pub const fn physical_size_mm(&self) -> Option<(u32, u32)> {
+        self.physical_mm
     }
 
     /// The buffer to draw into next.
@@ -790,6 +802,11 @@ fn pick_crtc<T: Copy + PartialEq>(current: Option<T>, possible: &[T], used: &[T]
     current.or_else(|| possible.iter().copied().find(|crtc| !used.contains(crtc)))
 }
 
+/// A connector's physical size, kept only when both dimensions are known.
+fn physical(size: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    size.filter(|(width, height)| *width > 0 && *height > 0)
+}
+
 /// Which of the connector's modes to set when its CRTC has none: the
 /// preferred one, else the first.
 fn pick_mode(preferred: &[bool]) -> Option<usize> {
@@ -826,6 +843,14 @@ mod tests {
         );
         assert_eq!(pick_crtc(None, &[3], &[3]), None);
         assert_eq!(pick_crtc::<u32>(None, &[], &[]), None);
+    }
+
+    #[test]
+    fn a_physical_size_is_kept_only_when_both_dimensions_are_known() {
+        assert_eq!(physical(Some((344, 194))), Some((344, 194)));
+        assert_eq!(physical(Some((0, 0))), None);
+        assert_eq!(physical(Some((344, 0))), None);
+        assert_eq!(physical(None), None);
     }
 
     #[test]

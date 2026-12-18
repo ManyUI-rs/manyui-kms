@@ -36,6 +36,12 @@ For a host that has independently established little-endian XRGB8888,
 slice with an explicit row pitch. It checks all bounds before writing and
 leaves row padding untouched. It does not negotiate a DRM format, allocate or
 map a framebuffer, prove scanout, or clear private content.
+`Surface::copy_rect_xrgb8888_le` copies one rectangle the same way, in
+place, so that a renderer renews only the damaged part of a back buffer.
+
+The platform's `Display::physical_size_mm` reports the chosen connector's
+physical size, as the driver gives it at open, or none when it is unknown
+(a zero dimension, as under QEMU).
 
 It is **not an Installer renderer**. Required work includes session and VT
 ownership, mode/CRTC selection, buffers and completed presentation, resize

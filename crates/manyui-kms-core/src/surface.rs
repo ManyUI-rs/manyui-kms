@@ -104,6 +104,60 @@ impl Surface {
         Ok(())
     }
 
+    /// Copy one rectangle of public pixels into the same place of an
+    /// explicitly little-endian XRGB8888 buffer laid out as the whole
+    /// surface (`pitch` bytes per row), as [`Surface::copy_xrgb8888_le`]
+    /// would write it: only the damaged part of a back buffer is renewed.
+    ///
+    /// The rectangle must lie within the surface, and the buffer hold its
+    /// last row; every bound is checked before writing, so a refused call
+    /// leaves `destination` unchanged. Pixels outside the rectangle, row
+    /// padding included, are left untouched; a zero-area rectangle is a
+    /// no-op.
+    pub fn copy_rect_xrgb8888_le(
+        &self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        destination: &mut [u8],
+        pitch: usize,
+    ) -> Result<(), Error> {
+        let right = x
+            .checked_add(width)
+            .filter(|right| *right <= self.width)
+            .ok_or(Error::OutOfBounds)?;
+        let bottom = y
+            .checked_add(height)
+            .filter(|bottom| *bottom <= self.height)
+            .ok_or(Error::OutOfBounds)?;
+        let stride = usize::try_from(self.width).map_err(|_| Error::TooLarge)?;
+        let row_bytes = stride.checked_mul(4).ok_or(Error::TooLarge)?;
+        if pitch < row_bytes {
+            return Err(Error::InvalidPitch);
+        }
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let (left, top) = (x as usize, y as usize);
+        let (right, bottom) = (right as usize, bottom as usize);
+        let required = (bottom - 1)
+            .checked_mul(pitch)
+            .and_then(|offset| offset.checked_add(right * 4))
+            .ok_or(Error::TooLarge)?;
+        if destination.len() < required {
+            return Err(Error::BufferTooSmall);
+        }
+        for row in top..bottom {
+            let source = &self.pixels[row * stride + left..row * stride + right];
+            let output = &mut destination[row * pitch + left * 4..row * pitch + right * 4];
+            for (pixel, target) in source.iter().zip(output.as_chunks_mut::<4>().0) {
+                *target = pixel.to_le_bytes();
+            }
+        }
+        Ok(())
+    }
+
     /// Fill a rectangle only when all of it lies within the surface. Invalid
     /// rectangles leave the surface unchanged; zero-area rectangles are no-ops.
     pub fn fill_rect(
@@ -213,5 +267,65 @@ mod tests {
             Err(Error::TooLarge)
         );
         assert_eq!(output, [0xee; 20]);
+    }
+
+    #[test]
+    fn copies_only_the_rectangle_in_place() {
+        let mut surface = Surface::new(3, 2, 6, Color::rgb(0x12, 0x34, 0x56)).unwrap();
+        surface
+            .fill_rect(1, 1, 2, 1, Color::rgb(0xa1, 0xb2, 0xc3))
+            .unwrap();
+        // Pitch 16: one padding pixel per row, never written.
+        let mut output = [0xee; 32];
+        surface
+            .copy_rect_xrgb8888_le(1, 1, 2, 1, &mut output, 16)
+            .unwrap();
+        let mut expected = [0xee; 32];
+        expected[20..28].copy_from_slice(&[0xc3, 0xb2, 0xa1, 0, 0xc3, 0xb2, 0xa1, 0]);
+        assert_eq!(output, expected);
+        // The whole surface by rectangles is the whole copy.
+        let mut whole = [0xee; 32];
+        surface.copy_xrgb8888_le(&mut whole, 16).unwrap();
+        let mut pieces = [0xee; 32];
+        surface
+            .copy_rect_xrgb8888_le(0, 0, 3, 1, &mut pieces, 16)
+            .unwrap();
+        surface
+            .copy_rect_xrgb8888_le(0, 1, 3, 1, &mut pieces, 16)
+            .unwrap();
+        assert_eq!(pieces, whole);
+    }
+
+    #[test]
+    fn refuses_a_rectangle_out_of_bounds_or_a_short_buffer_without_writing() {
+        let surface = Surface::new(3, 2, 6, Color::rgb(1, 2, 3)).unwrap();
+        let mut output = [0xee; 32];
+        assert_eq!(
+            surface.copy_rect_xrgb8888_le(2, 0, 2, 1, &mut output, 16),
+            Err(Error::OutOfBounds)
+        );
+        assert_eq!(
+            surface.copy_rect_xrgb8888_le(0, u32::MAX, 1, 2, &mut output, 16),
+            Err(Error::OutOfBounds)
+        );
+        assert_eq!(
+            surface.copy_rect_xrgb8888_le(0, 0, 1, 1, &mut output, 11),
+            Err(Error::InvalidPitch)
+        );
+        // The last row needs 16 + 12 bytes.
+        assert_eq!(
+            surface.copy_rect_xrgb8888_le(0, 1, 3, 1, &mut output[..27], 16),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(
+            surface.copy_rect_xrgb8888_le(0, 0, 1, 2, &mut output, usize::MAX),
+            Err(Error::TooLarge)
+        );
+        assert_eq!(output, [0xee; 32]);
+        // Zero area: nothing to do, even with an empty buffer.
+        assert_eq!(
+            surface.copy_rect_xrgb8888_le(1, 1, 0, 1, &mut [], 12),
+            Ok(())
+        );
     }
 }
