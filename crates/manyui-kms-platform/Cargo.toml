@@ -2,6 +2,8 @@
 name = "manyui-kms-platform"
 version = "0.0.0"
 edition = "2021"
+# slice::as_chunks_mut (manyui-kms-core surface copies) is stable since 1.88.
+rust-version = "1.88"
 license = "MIT"
 publish = false
 description = "KMS platform for ManyUI: DRM output, virtual-console ownership and grabbed keyboards"

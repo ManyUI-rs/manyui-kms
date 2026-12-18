@@ -6,6 +6,8 @@ members = ["crates/manyui-kms-core", "crates/manyui-kms-platform"]
 name = "manyui-kms"
 version = "0.0.0"
 edition = "2021"
+# slice::as_chunks_mut (manyui-kms-core surface copies) is stable since 1.88.
+rust-version = "1.88"
 license = "MIT"
 publish = false
 description = "Experimental explicit-fd DRM/KMS platform for ManyUI"
