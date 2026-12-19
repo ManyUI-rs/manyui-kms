@@ -763,10 +763,7 @@ impl Display {
     pub fn enter_private(&mut self) -> io::Result<()> {
         self.usable()?;
         if swap_active(&std::fs::read_to_string("/proc/swaps")?) {
-            return Err(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "swap active",
-            ));
+            return Err(io::Error::new(io::ErrorKind::ResourceBusy, "swap active"));
         }
         let card = self.card.clone();
         let _hold = card.hold()?;
