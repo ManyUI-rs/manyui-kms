@@ -43,6 +43,16 @@ The platform's `Display::physical_size_mm` reports the chosen connector's
 physical size, as the driver gives it at open, or none when it is unknown
 (a zero dimension, as under QEMU).
 
+Private screens (MUI-050, `architecture/private-notice-kms.md` in the
+specification): `Display::enter_private` and `Display::leave_private`
+(blank frame confirmed on the CRTC, then both dumb buffers overwritten with
+volatile writes), a wipe in the console owner's release before master is
+dropped, and `sys::Pinned`, which locks a private frame's whole pages and
+keeps them out of forks and core dumps. The platform calls no PRIME or flink
+ioctl and hands out no buffer handle or card descriptor; a test scans the
+sources. Unqualified: per-driver scanout copies are a point of hardware
+qualification.
+
 It is **not an Installer renderer**. Required work includes session and VT
 ownership, mode/CRTC selection, buffers and completed presentation, resize
 and hotplug invalidation, input and exact XKB with dead/Compose detection,

@@ -61,11 +61,37 @@
 //!   The previous framebuffer id is an observation from open: it may no
 //!   longer exist, in which case the CRTC is disabled. If neither
 //!   succeeds, nothing is wiped or destroyed (quarantine).
+//!
+//! # Private screens (MUI-050)
+//!
+//! A host that shows on-screen-only content (Installer's recovery key and
+//! its QR code) calls [`Display::enter_private`] before drawing it and
+//! [`Display::leave_private`] when the screen is left. Between the two:
+//!
+//! * every mapping of a dumb buffer is kept out of forks and core dumps
+//!   (`MADV_DONTFORK`, `MADV_DONTDUMP`) until it is unmapped;
+//! * a console loss wipes at once, in the console owner's release, before
+//!   master is dropped: both dumb buffers are overwritten, then a full mode
+//!   set puts a blank buffer on the CRTC, confirmed when it returns, so
+//!   that the scanout and the copies the display path keeps (a shadow
+//!   buffer, the firmware framebuffer, a virtio host resource) are blank
+//!   before another client may take the card. Any failure there is an
+//!   unknown outcome: the display is quarantined and the release fails,
+//!   which the owner reports as unknown (the host exits). After such a
+//!   wipe nothing more is drawn or presented until the host has called
+//!   [`Display::leave_private`]: the private screen is never redrawn by
+//!   the platform, and the host decides what to show on the return.
+//!
+//! The host keeps its own copies (the private frame, the view) and wipes
+//! them on [`Leave`] and on the owner's loss event; [`crate::sys::Pinned`]
+//! locks the private frame's pages. Nothing here hands out a GEM handle, a
+//! dumb-buffer handle or the card's descriptor, and no PRIME or flink
+//! ioctl is called (a test scans the sources for them).
 
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -77,12 +103,47 @@ use drm::control::{
 };
 use drm::Device as BasicDevice;
 
+use zeroize::Zeroize;
+
 use crate::console::MasterOps;
 
 /// Bits per pixel of XRGB8888.
 const BPP: u32 = 32;
 /// How long a flip may stay outstanding before the display is quarantined.
 pub const FLIP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// No private screen: the display's state at open.
+const PUBLIC: u8 = 0;
+/// A private screen may be in the buffers ([`Display::enter_private`]).
+const PRIVATE: u8 = 1;
+/// A console loss wiped a private screen: nothing is drawn or presented
+/// until [`Display::leave_private`].
+const WIPED_ON_LOSS: u8 = 2;
+
+/// How leaving a private screen ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Leave {
+    /// A blank frame was confirmed on the CRTC (a page flip's completion
+    /// read, or a mode set returned) and then both dumb buffers were
+    /// overwritten; or a console loss already did the same.
+    Wiped,
+    /// A step failed or its outcome is unknown: the host overwrites what
+    /// it still holds, shows nothing more, reports its failure and exits.
+    /// It never retries on this card.
+    Unknown,
+}
+
+/// What the console owner's release needs to wipe a private screen with
+/// the card alone: the buffers, a blank framebuffer and how to set it.
+#[derive(Clone)]
+struct Blank {
+    dumbs: Vec<DumbBuffer>,
+    framebuffer: framebuffer::Handle,
+    crtc: crtc::Handle,
+    connectors: Vec<connector::Handle>,
+    mode: Mode,
+}
 
 /// The card, shared by the display and its master handle. Every operation
 /// on it (mapping, mode set, flip, event read, master set or drop) holds
@@ -173,6 +234,10 @@ pub struct Master {
     card: Card,
     /// Set when master was regained: the next present sets the CRTC.
     regained: Arc<AtomicBool>,
+    /// The display's private state, shared.
+    private: Arc<AtomicU8>,
+    /// How to blank the CRTC; `None` once the buffers are released.
+    blank: Option<Blank>,
 }
 
 impl MasterOps for Master {
@@ -183,9 +248,44 @@ impl MasterOps for Master {
         Ok(())
     }
 
+    /// Drops master; while a private screen may be up, wipes it first (see
+    /// the module documentation). The card's lock is held throughout, so
+    /// no frame is mapped and nothing is presented in between.
     fn release(&self) -> io::Result<()> {
         let _hold = self.card.hold()?;
+        if self.private.load(SeqCst) == PRIVATE {
+            self.wipe_for_loss()
+                .inspect_err(|_| self.card.invalidate())?;
+            self.private.store(WIPED_ON_LOSS, SeqCst);
+        }
         self.card.release_master_lock()
+    }
+}
+
+impl Master {
+    /// Overwrites both dumb buffers, then sets one of them, now blank, on
+    /// the CRTC with a full mode set. Which buffer is front is the
+    /// display's to know, not this handle's: both are overwritten first,
+    /// the front one possibly while it is scanned out, which shows blank.
+    /// A flip in flight completes before the mode set applies (the kernel
+    /// serialises commits on a CRTC); its event is read by the display as
+    /// usual.
+    fn wipe_for_loss(&self) -> io::Result<()> {
+        let blank = self
+            .blank
+            .as_ref()
+            .ok_or_else(|| io::Error::other("buffers released"))?;
+        for dumb in &blank.dumbs {
+            let mut dumb = *dumb;
+            self.card.map_dumb_buffer(&mut dumb)?.as_mut().zeroize();
+        }
+        self.card.set_crtc(
+            blank.crtc,
+            Some(blank.framebuffer),
+            (0, 0),
+            &blank.connectors,
+            Some(blank.mode),
+        )
     }
 }
 
@@ -215,6 +315,9 @@ pub struct Display {
     closed: bool,
     /// The next present must set the CRTC (first frame, master regained).
     regained: Arc<AtomicBool>,
+    /// [`PUBLIC`], [`PRIVATE`] or [`WIPED_ON_LOSS`], shared with
+    /// [`Master`].
+    private: Arc<AtomicU8>,
     saved: Saved,
 }
 
@@ -230,7 +333,7 @@ impl Display {
     ///
     /// The descriptor is opened here, read-write, `O_CLOEXEC` and
     /// non-blocking, never duplicated, never handed out for reading (see
-    /// [`Display::fd`]) and closed only with the display: this display is
+    /// [`Display::poll`]) and closed only with the display: this display is
     /// the only submitter of flips on it and the only reader of its events.
     /// Events already queued on it at open are read and discarded. These
     /// are properties of this code within one process that does not fork;
@@ -336,6 +439,7 @@ impl Display {
             showing: false,
             closed: false,
             regained: Arc::new(AtomicBool::new(true)),
+            private: Arc::new(AtomicU8::new(PUBLIC)),
             saved,
         };
         // On error, Drop destroys what was made: nothing was shown yet;
@@ -424,6 +528,7 @@ impl Display {
     /// The mapping failed.
     pub fn back(&mut self) -> io::Result<Frame<'_>> {
         self.usable()?;
+        self.drawable()?;
         if self.pending {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -438,7 +543,14 @@ impl Display {
             .as_mut()
             .ok_or_else(|| io::Error::other("buffer released"))?;
         let pitch = pitch_of(dumb);
-        let mapping = card.map_dumb_buffer(dumb)?;
+        let mut mapping = card.map_dumb_buffer(dumb)?;
+        // Read under the lock: a release that wiped a private screen
+        // changes it only while holding the lock.
+        match self.private.load(SeqCst) {
+            PUBLIC => {}
+            PRIVATE => crate::sys::exclude(mapping.as_mut())?,
+            _ => return Err(wiped_on_loss()),
+        }
         Ok(Frame {
             mapping,
             _hold: hold,
@@ -460,6 +572,13 @@ impl Display {
     /// example `EACCES` while master is dropped: the host then waits for
     /// the console's return.
     pub fn present(&mut self) -> io::Result<()> {
+        self.drawable()?;
+        self.show_back(false)
+    }
+
+    /// [`Display::present`]; `blank` lets [`Display::leave_private`] show
+    /// its blank frame after a console loss wiped the private screen.
+    fn show_back(&mut self, blank: bool) -> io::Result<()> {
         self.usable()?;
         if self.pending {
             return Err(io::Error::new(
@@ -472,6 +591,10 @@ impl Display {
             .ok_or_else(|| io::Error::other("buffer released"))?;
         let card = self.card.clone();
         let _hold = card.hold()?;
+        // Checked under the lock, as in `back`.
+        if !blank && self.private.load(SeqCst) == WIPED_ON_LOSS {
+            return Err(wiped_on_loss());
+        }
         if self.regained.load(SeqCst) {
             // A full mode set replaces the scanout at once: the previous
             // front is retired when this returns. A refusal proved to have
@@ -597,11 +720,102 @@ impl Display {
     }
 
     /// The handle the console owner uses to drop and regain DRM master.
+    ///
+    /// The handle records the display's buffers when it is made, to wipe
+    /// them on a console loss: take it after [`Display::open`] returned,
+    /// once. Buffers are never recreated today; if they were, an older
+    /// handle would be stale.
     pub fn master(&self) -> Master {
+        let dumbs: Option<Vec<DumbBuffer>> =
+            self.buffers.iter().map(|buffer| buffer.dumb).collect();
+        let blank = match (dumbs, self.buffers[0].framebuffer) {
+            (Some(dumbs), Some(framebuffer)) => Some(Blank {
+                dumbs,
+                framebuffer,
+                crtc: self.crtc,
+                connectors: self.connectors.clone(),
+                mode: self.mode,
+            }),
+            _ => None,
+        };
         Master {
             card: self.card.clone(),
             regained: Arc::clone(&self.regained),
+            private: Arc::clone(&self.private),
+            blank,
         }
+    }
+
+    /// Marks the buffers as holding a private screen from now on, until
+    /// [`Display::leave_private`]: mappings are kept out of forks and core
+    /// dumps, and a console loss wipes them before master is dropped.
+    ///
+    /// The dumb buffers of shmem-backed drivers are swappable, so a private
+    /// screen is refused while any swap is active (`/proc/swaps` lists a
+    /// device): the medium's own assertion covers its configuration, this
+    /// check what was turned on since (MUI-050 item 6).
+    ///
+    /// # Errors
+    ///
+    /// The display is quarantined; a console loss wiped a private screen
+    /// that the host has not left yet; swap is active (`ResourceBusy`,
+    /// "swap active"), or `/proc/swaps` cannot be read.
+    pub fn enter_private(&mut self) -> io::Result<()> {
+        self.usable()?;
+        if swap_active(&std::fs::read_to_string("/proc/swaps")?) {
+            return Err(io::Error::new(io::ErrorKind::ResourceBusy, "swap active"));
+        }
+        let card = self.card.clone();
+        let _hold = card.hold()?;
+        match self.private.load(SeqCst) {
+            WIPED_ON_LOSS => Err(wiped_on_loss()),
+            _ => {
+                self.private.store(PRIVATE, SeqCst);
+                Ok(())
+            }
+        }
+    }
+
+    /// Leaves a private screen, in this order: any flip outstanding
+    /// completes; the back buffer is overwritten; it is presented, blank,
+    /// and that is confirmed (a mode set returned, or the flip's
+    /// completion read within [`FLIP_TIMEOUT`]); then the other buffer,
+    /// the former front, is overwritten. Overwrites are volatile
+    /// (`zeroize`) through a fresh mapping, unmapped after.
+    ///
+    /// If a console loss already wiped the screen, [`Leave::Wiped`] is
+    /// reported whatever the steps above gave while master was away.
+    ///
+    /// The host then wipes its private frame, drops its view, repaints its
+    /// public renderer whole, and only then draws the next public frame.
+    pub fn leave_private(&mut self) -> Leave {
+        let left = self.blank_and_wipe();
+        // Read after the steps: a release may have run between them.
+        let lost = self.private.load(SeqCst) == WIPED_ON_LOSS;
+        match left {
+            Ok(()) => {}
+            Err(_) if lost && !self.quarantined() => {}
+            Err(_) => return Leave::Unknown,
+        }
+        self.private.store(PUBLIC, SeqCst);
+        Leave::Wiped
+    }
+
+    fn blank_and_wipe(&mut self) -> io::Result<()> {
+        self.settle()?;
+        self.wipe()?;
+        self.show_back(true)?;
+        self.settle()?;
+        self.wipe()
+    }
+
+    /// Refuses drawing and presenting after a console loss wiped a private
+    /// screen the host has not left yet.
+    fn drawable(&self) -> io::Result<()> {
+        if self.private.load(SeqCst) == WIPED_ON_LOSS {
+            return Err(wiped_on_loss());
+        }
+        Ok(())
     }
 
     /// Whether nothing more may be done: a flip never completed or the
@@ -706,6 +920,9 @@ impl Display {
                 return Err(error);
             }
         }
+        // Nothing private is left, and the master handles' buffers are
+        // gone: their release has nothing more to wipe.
+        self.private.store(PUBLIC, SeqCst);
         Ok(())
     }
 }
@@ -729,7 +946,9 @@ impl Buffer {
     /// is neither front nor in flight.
     fn zero(&mut self, card: &Card) -> io::Result<()> {
         if let Some(dumb) = self.dumb.as_mut() {
-            card.map_dumb_buffer(dumb)?.fill(0);
+            // Volatile writes (`zeroize`): a `fill(0)` just before the
+            // unmapping could be dropped by the compiler.
+            card.map_dumb_buffer(dumb)?.as_mut().zeroize();
         }
         Ok(())
     }
@@ -792,6 +1011,18 @@ fn refused_before_handler(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM))
 }
 
+/// Whether `/proc/swaps` lists a swap device: any line after its header.
+fn swap_active(swaps: &str) -> bool {
+    swaps.lines().skip(1).any(|line| !line.trim().is_empty())
+}
+
+fn wiped_on_loss() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "a console loss wiped the private screen: leave it first",
+    )
+}
+
 fn not_found(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, what)
 }
@@ -851,6 +1082,19 @@ mod tests {
         assert_eq!(physical(Some((0, 0))), None);
         assert_eq!(physical(Some((344, 0))), None);
         assert_eq!(physical(None), None);
+    }
+
+    #[test]
+    fn any_listed_swap_device_is_active_swap() {
+        let header = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
+        assert!(!swap_active(header));
+        assert!(!swap_active(""));
+        assert!(swap_active(&format!(
+            "{header}/dev/zram0                              partition\t8388604\t\t0\t\t100\n"
+        )));
+        assert!(swap_active(&format!(
+            "{header}/swapfile                               file\t\t1048572\t\t0\t\t-2\n"
+        )));
     }
 
     #[test]
