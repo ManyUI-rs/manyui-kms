@@ -750,12 +750,24 @@ impl Display {
     /// [`Display::leave_private`]: mappings are kept out of forks and core
     /// dumps, and a console loss wipes them before master is dropped.
     ///
+    /// The dumb buffers of shmem-backed drivers are swappable, so a private
+    /// screen is refused while any swap is active (`/proc/swaps` lists a
+    /// device): the medium's own assertion covers its configuration, this
+    /// check what was turned on since (MUI-050 item 6).
+    ///
     /// # Errors
     ///
-    /// The display is quarantined, or a console loss wiped a private screen
-    /// that the host has not left yet.
+    /// The display is quarantined; a console loss wiped a private screen
+    /// that the host has not left yet; swap is active (`ResourceBusy`,
+    /// "swap active"), or `/proc/swaps` cannot be read.
     pub fn enter_private(&mut self) -> io::Result<()> {
         self.usable()?;
+        if swap_active(&std::fs::read_to_string("/proc/swaps")?) {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "swap active",
+            ));
+        }
         let card = self.card.clone();
         let _hold = card.hold()?;
         match self.private.load(SeqCst) {
@@ -1002,6 +1014,11 @@ fn refused_before_handler(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM))
 }
 
+/// Whether `/proc/swaps` lists a swap device: any line after its header.
+fn swap_active(swaps: &str) -> bool {
+    swaps.lines().skip(1).any(|line| !line.trim().is_empty())
+}
+
 fn wiped_on_loss() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -1068,6 +1085,19 @@ mod tests {
         assert_eq!(physical(Some((0, 0))), None);
         assert_eq!(physical(Some((344, 0))), None);
         assert_eq!(physical(None), None);
+    }
+
+    #[test]
+    fn any_listed_swap_device_is_active_swap() {
+        let header = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
+        assert!(!swap_active(header));
+        assert!(!swap_active(""));
+        assert!(swap_active(&format!(
+            "{header}/dev/zram0                              partition\t8388604\t\t0\t\t100\n"
+        )));
+        assert!(swap_active(&format!(
+            "{header}/swapfile                               file\t\t1048572\t\t0\t\t-2\n"
+        )));
     }
 
     #[test]
