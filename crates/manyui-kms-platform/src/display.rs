@@ -254,7 +254,8 @@ impl MasterOps for Master {
     fn release(&self) -> io::Result<()> {
         let _hold = self.card.hold()?;
         if self.private.load(SeqCst) == PRIVATE {
-            self.wipe_for_loss().inspect_err(|_| self.card.invalidate())?;
+            self.wipe_for_loss()
+                .inspect_err(|_| self.card.invalidate())?;
             self.private.store(WIPED_ON_LOSS, SeqCst);
         }
         self.card.release_master_lock()
@@ -332,7 +333,7 @@ impl Display {
     ///
     /// The descriptor is opened here, read-write, `O_CLOEXEC` and
     /// non-blocking, never duplicated, never handed out for reading (see
-    /// [`Display::fd`]) and closed only with the display: this display is
+    /// [`Display::poll`]) and closed only with the display: this display is
     /// the only submitter of flips on it and the only reader of its events.
     /// Events already queued on it at open are read and discarded. These
     /// are properties of this code within one process that does not fork;

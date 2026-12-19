@@ -653,7 +653,9 @@ mod memory_tests {
     #[test]
     fn only_flag_advices_are_given() {
         assert_eq!(
-            advise(0, 0, libc::MADV_DONTNEED).err().map(|error| error.kind()),
+            advise(0, 0, libc::MADV_DONTNEED)
+                .err()
+                .map(|error| error.kind()),
             Some(io::ErrorKind::InvalidInput)
         );
     }
