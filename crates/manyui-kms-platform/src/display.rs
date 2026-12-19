@@ -719,6 +719,11 @@ impl Display {
     }
 
     /// The handle the console owner uses to drop and regain DRM master.
+    ///
+    /// The handle records the display's buffers when it is made, to wipe
+    /// them on a console loss: take it after [`Display::open`] returned,
+    /// once. Buffers are never recreated today; if they were, an older
+    /// handle would be stale.
     pub fn master(&self) -> Master {
         let dumbs: Option<Vec<DumbBuffer>> =
             self.buffers.iter().map(|buffer| buffer.dumb).collect();

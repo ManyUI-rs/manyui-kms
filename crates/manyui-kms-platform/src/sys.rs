@@ -357,11 +357,21 @@ impl Pinned {
     /// core dumps. Both must be multiples of the page size, and the length
     /// non-zero.
     ///
+    /// The process's `RLIMIT_MEMLOCK` must hold the whole range: an
+    /// unprivileged process under systemd gets 8 MiB by default, less than
+    /// one 1920×1080 XRGB8888 frame (about 8.3 MB). The service sets
+    /// `LimitMEMLOCK=` to at least the display's width × height × 4,
+    /// rounded up to whole pages (MUI-050 item 6).
+    ///
     /// # Errors
     ///
     /// `InvalidInput` for a range that is not whole pages; otherwise the
-    /// first call that failed (`ENOMEM` for a range not mapped, or over
-    /// `RLIMIT_MEMLOCK`). What was applied before it is undone.
+    /// first call that failed, with its errno. Over `RLIMIT_MEMLOCK`,
+    /// `mlock` fails with `ENOMEM`, which `io::Error::kind` gives as
+    /// `OutOfMemory`; with a limit of 0 and no `CAP_IPC_LOCK`, with `EPERM`
+    /// (`PermissionDenied`). A live frame's range is always mapped, so for
+    /// it `OutOfMemory` means the limit. What was applied before the
+    /// failure is undone.
     pub fn pin(address: *const u8, length: usize) -> io::Result<Self> {
         let page = page_size()?;
         let address = address as usize;
