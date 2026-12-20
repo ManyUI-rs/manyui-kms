@@ -37,8 +37,15 @@
 //! * An event node that cannot be opened: `ENOENT` or `ENODEV` means it is
 //!   gone and it is skipped; any other error fails `grab_all` (or `drain`,
 //!   for a node plugged in), since it cannot be shown not to be a keyboard.
-//!   A node just created may not have its permissions yet: the loss that
-//!   follows is retaken by the console owner once it has them.
+//! * Except a node plugged in that this process may not open yet (`EACCES`
+//!   or `EPERM`): the kernel creates it for root only, and udev gives it its
+//!   group and mode a moment later. It is tried again at that change (the
+//!   watch reports `ATTRIB`), and the generation goes on meanwhile: a node
+//!   it cannot open gives it no key, and K_OFF keeps that device's keys
+//!   from the console beneath. Any input device plugged in passes through
+//!   this window, a mouse or a tablet too (I18N-004: adding one must not
+//!   end the generation). A node that never becomes readable stays out,
+//!   as a keyboard plugged in after the watch was last read does.
 //! * A node that is not an evdev device (`ENOTTY` or `EINVAL` from the
 //!   evdev version query) cannot be a keyboard and is skipped.
 //!
@@ -391,7 +398,12 @@ impl Keyboards {
         for name in names {
             if seen.insert(name.clone()) {
                 let path = self.directory.join(name);
-                self.admit(&path).map_err(|_| LossReason::Keyboard)?;
+                match self.admit(&path) {
+                    Ok(_) => {}
+                    // Not readable yet: tried again at its ATTRIB.
+                    Err(Admission::Open(error)) if not_yet(&error) => {}
+                    Err(_) => return Err(LossReason::Keyboard),
+                }
             }
         }
         Ok(())
@@ -409,6 +421,11 @@ enum Admission {
 /// The node is gone.
 fn gone(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENODEV))
+}
+
+/// The node is not readable by this process (yet): permission denied.
+fn not_yet(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM))
 }
 
 /// The node answers no evdev query: it is no input device.
@@ -710,6 +727,29 @@ mod tests {
     fn no_fallback_for_an_unknown_or_empty_layout() {
         assert!(Decoder::new(&tuple("zz-no-such-layout", "")).is_err());
         assert!(Decoder::new(&tuple("", "")).is_err());
+    }
+
+    #[test]
+    fn a_node_plugged_in_not_readable_yet_does_not_end_the_generation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kms-keyboard-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut keyboards = Keyboards::new(&tuple("us", ""), dir.clone()).unwrap();
+        keyboards.grab_all().unwrap();
+        // As the kernel creates it, before udev: root only. (As root the
+        // open succeeds and the empty file is no evdev device: skipped.)
+        let node = dir.join("event7");
+        std::fs::write(&node, b"").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut keys = Vec::new();
+        assert_eq!(keyboards.drain(&mut |k| keys.push(k)), Ok(()));
+        // udev's change: readable now, and still no keyboard.
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(keyboards.drain(&mut |k| keys.push(k)), Ok(()));
+        assert_eq!(keyboards.grabbed(), 0);
+        assert!(keys.is_empty());
+        let _ = keyboards.release_all();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
