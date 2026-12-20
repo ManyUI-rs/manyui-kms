@@ -71,7 +71,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use manyui_kms_core::input::{
-    Event, InputWord, Key, LossReason, Outcome, Stage, State, Step, StepReport,
+    Event, InputWord, Key, LossReason, Outcome, Pointer, Stage, State, Step, StepReport,
 };
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::pipe::PipeFlags;
@@ -161,6 +161,12 @@ pub trait KeyboardSet {
     fn set_layout(&mut self, tuple: &XkbTuple) -> io::Result<()> {
         let _ = tuple;
         Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// Reads the pointer events ready, after [`KeyboardSet::drain`]. A
+    /// pointer that fails is dropped: it never ends the generation, and
+    /// never touches the keyboards (I18N-004). None by default.
+    fn drain_pointer(&mut self, emit: &mut dyn FnMut(Pointer)) {
+        let _ = emit;
     }
 }
 
@@ -411,6 +417,17 @@ impl<C: ConsoleOps, K: KeyboardSet, M: MasterOps> Owner<C, K, M> {
                 }
             }
         });
+        // Pointer events go on the same channel, so the host sees keys,
+        // pointer events and losses in one order.
+        if result.is_ok() {
+            self.keyboards.drain_pointer(&mut |event| {
+                if let State::Open(generation) = word.state() {
+                    if keys.try_send(Event::Pointer { generation, event }).is_err() {
+                        dropped += 1;
+                    }
+                }
+            });
+        }
         self.dropped_keys += dropped;
         if let Err(reason) = result {
             if self.phase == Phase::Held {

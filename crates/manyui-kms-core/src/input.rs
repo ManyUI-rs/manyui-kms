@@ -346,6 +346,30 @@ pub struct StepReport {
     pub outcome: Outcome,
 }
 
+/// One pointer event, in display pixels (kms-graphical-renderer §6.2).
+/// Public: a position, the primary button or wheel steps, never a history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    /// The pointer is at `x`, `y`, clamped to the display.
+    Moved {
+        /// Column, from 0.
+        x: u32,
+        /// Row, from 0.
+        y: u32,
+    },
+    /// The primary button (or a touch) was pressed or released. A release
+    /// always follows a press of the same generation; none is invented.
+    Button {
+        /// Pressed (`true`) or released.
+        pressed: bool,
+    },
+    /// Whole wheel steps: positive up (away from the person), negative down.
+    Wheel {
+        /// Steps, never 0.
+        steps: i32,
+    },
+}
+
 /// An event from the platform to the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -368,6 +392,12 @@ pub enum Event {
     },
     /// One decoded key. The host admits it with `InputWord::admits`.
     Key { generation: Generation, key: Key },
+    /// One pointer event, in order with the keys on the same channel. The
+    /// host admits it with `InputWord::admits`, as a key.
+    Pointer {
+        generation: Generation,
+        event: Pointer,
+    },
     /// The display must be drawn again (return to the console).
     Redraw,
 }

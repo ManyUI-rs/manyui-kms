@@ -196,6 +196,8 @@ struct FakeKeyboards {
     keys: Vec<Key>,
     fail_after_keys: Option<LossReason>,
     layout: String,
+    /// Pointer events ready, read after the keys.
+    pointer: Vec<Pointer>,
 }
 
 impl FakeKeyboards {
@@ -207,6 +209,7 @@ impl FakeKeyboards {
             keys: Vec::new(),
             fail_after_keys: None,
             layout: "us".to_owned(),
+            pointer: Vec::new(),
         }
     }
 }
@@ -259,6 +262,11 @@ impl KeyboardSet for FakeKeyboards {
         }
         self.layout.clone_from(&tuple.layout);
         Ok(())
+    }
+    fn drain_pointer(&mut self, emit: &mut dyn FnMut(Pointer)) {
+        for event in self.pointer.drain(..) {
+            emit(event);
+        }
     }
 }
 
@@ -1081,4 +1089,52 @@ fn a_panic_in_the_owner_closes_the_word_and_marks_it_failed() {
     let refused = spawn_rig(&console, &log, Grab::Works);
     assert!(refused.is_err());
     free_owner_for_tests();
+}
+
+#[test]
+fn pointer_events_follow_the_keys_on_the_same_channel_with_their_generation() {
+    let mut rig = rig();
+    let generation = rig.acquired();
+    rig.owner.keyboards.keys.push(Key::Enter);
+    rig.owner.keyboards.pointer = vec![
+        Pointer::Moved { x: 3, y: 4 },
+        Pointer::Button { pressed: true },
+    ];
+    rig.owner.read_keys();
+    let events: Vec<Event> = rig.keys.try_iter().collect();
+    assert_eq!(
+        events,
+        [
+            Event::Key {
+                generation,
+                key: Key::Enter
+            },
+            Event::Pointer {
+                generation,
+                event: Pointer::Moved { x: 3, y: 4 }
+            },
+            Event::Pointer {
+                generation,
+                event: Pointer::Button { pressed: true }
+            },
+        ]
+    );
+}
+
+#[test]
+fn no_pointer_event_is_sent_once_the_keyboards_end_the_generation() {
+    let mut rig = rig();
+    let _ = rig.acquired();
+    rig.owner.keyboards.fail_after_keys = Some(LossReason::Keyboard);
+    rig.owner.keyboards.pointer = vec![Pointer::Button { pressed: true }];
+    rig.owner.read_keys();
+    assert!(rig.keys.try_iter().next().is_none());
+}
+
+#[test]
+fn pointer_events_while_input_is_closed_are_dropped() {
+    let mut rig = rig();
+    rig.owner.keyboards.pointer = vec![Pointer::Wheel { steps: 1 }];
+    rig.owner.read_keys();
+    assert!(rig.keys.try_iter().next().is_none());
 }

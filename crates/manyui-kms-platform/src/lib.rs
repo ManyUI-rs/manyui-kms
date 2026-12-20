@@ -26,21 +26,24 @@
 pub mod console;
 pub mod display;
 pub mod keyboard;
+pub mod pointer;
 pub mod sys;
 
 pub use manyui_kms_core::input::{
-    Event, Generation, InputWord, Key, LossReason, Outcome, SendEnd, Stage, State, Step, StepReport,
+    Event, Generation, InputWord, Key, LossReason, Outcome, Pointer, SendEnd, Stage, State, Step,
+    StepReport,
 };
 
 #[cfg(test)]
 mod no_export {
     /// Every source file of this crate, tests included.
-    const SOURCES: [(&str, &str); 6] = [
+    const SOURCES: [(&str, &str); 7] = [
         ("lib.rs", include_str!("lib.rs")),
         ("console.rs", include_str!("console.rs")),
         ("console/tests.rs", include_str!("console/tests.rs")),
         ("display.rs", include_str!("display.rs")),
         ("keyboard.rs", include_str!("keyboard.rs")),
+        ("pointer.rs", include_str!("pointer.rs")),
         ("sys.rs", include_str!("sys.rs")),
     ];
 
