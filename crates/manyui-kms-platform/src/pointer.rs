@@ -107,8 +107,8 @@ impl Tracker {
     pub fn new(size: (u32, u32)) -> Self {
         let mut tracker = Self {
             size,
-            x: 0,
-            y: 0,
+            x: i64::from(size.0 / 2),
+            y: i64::from(size.1 / 2),
             shown: None,
             pressed: false,
             hi_res: 0,
@@ -126,12 +126,13 @@ impl Tracker {
         self.clamp();
     }
 
-    /// Forgets the button, the wheel and any frame in progress, and puts
-    /// the pointer at the display's centre. Nothing is given for it: the
-    /// next motion gives the position.
+    /// Forgets the button, the wheel and any frame in progress. The
+    /// position is kept: an absolute device does not report a position it
+    /// already reported, so a click after a reset happens where the pointer
+    /// is (see [`Tracker::place`]). The next report gives the position
+    /// again.
     pub fn reset(&mut self) {
-        self.x = i64::from(self.size.0 / 2);
-        self.y = i64::from(self.size.1 / 2);
+        self.clamp();
         self.shown = None;
         self.pressed = false;
         self.hi_res = 0;
@@ -145,6 +146,20 @@ impl Tracker {
         let max_y = i64::from(self.size.1.saturating_sub(1));
         self.x = self.x.clamp(0, max_x);
         self.y = self.y.clamp(0, max_y);
+    }
+
+    /// An absolute device's position read from the kernel (`x`, `y` in
+    /// its units): the pointer is there. Relative devices and touchpads
+    /// have no position of their own.
+    pub fn place(&mut self, axes: &Axes, x: i32, y: i32) {
+        if axes.mode != Mode::Absolute {
+            return;
+        }
+        if let (Some(rx), Some(ry)) = (axes.x, axes.y) {
+            self.x = Self::scale(x, rx, self.size.0);
+            self.y = Self::scale(y, ry, self.size.1);
+            self.shown = None;
+        }
     }
 
     /// The position, when it changed since last given.
@@ -354,6 +369,27 @@ impl Pointers {
         });
         self.scan();
         self.tracker.reset();
+        self.sync();
+    }
+
+    /// Puts the pointer where an absolute device (a tablet, a touch screen)
+    /// says it is: after a grab, a reset or a device plugged in, its next
+    /// click may come with no motion (the kernel drops a report of the
+    /// position it already has).
+    fn sync(&mut self) {
+        let Self {
+            devices, tracker, ..
+        } = self;
+        for device in devices.iter().filter(|d| d.axes.mode == Mode::Absolute) {
+            let Ok(state) = device.device.get_abs_state() else {
+                continue;
+            };
+            if let (Some(x), Some(y)) =
+                (state.get(usize::from(ABS_X)), state.get(usize::from(ABS_Y)))
+            {
+                tracker.place(&device.axes, x.value, y.value);
+            }
+        }
     }
 
     /// Releases every grab by closing the devices.
@@ -380,9 +416,11 @@ impl Pointers {
             .collect()
     }
 
-    /// Forgets the button, the wheel and the position.
+    /// Forgets the button and the wheel; the position is kept, and read
+    /// again from an absolute device.
     pub fn reset(&mut self) {
         self.tracker.reset();
+        self.sync();
     }
 
     /// New nodes reported by the watch are admitted; an overflow rescans.
@@ -409,14 +447,20 @@ impl Pointers {
         }
         if rescan {
             self.scan();
+            self.sync();
             return;
         }
         let mut seen = HashSet::new();
+        let mut admitted = false;
         for name in names {
             if seen.insert(name.clone()) {
                 let path = self.directory.join(name);
-                self.admit(&path);
+                admitted |= self.admit(&path);
             }
+        }
+        if admitted {
+            // A tablet plugged in: the pointer is where it says.
+            self.sync();
         }
     }
 
@@ -805,7 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reset_puts_the_pointer_back_and_forgets_the_button() {
+    fn a_reset_keeps_the_position_and_forgets_the_button() {
         let mut t = Tracker::new((100, 100));
         let _ = feed(
             &mut t,
@@ -818,9 +862,37 @@ mod tests {
         );
         t.reset();
         let out = feed(&mut t, &MOUSE, &[(EventType::KEY, BTN_LEFT, 0), SYN]);
-        assert_eq!(out, [Pointer::Moved { x: 50, y: 50 }], "no release");
+        assert_eq!(out, [Pointer::Moved { x: 70, y: 50 }], "no release");
         let out = feed(&mut t, &MOUSE, &[(EventType::RELATIVE, REL_X, 1), SYN]);
-        assert_eq!(out, [Pointer::Moved { x: 51, y: 50 }]);
+        assert_eq!(out, [Pointer::Moved { x: 71, y: 50 }]);
+    }
+
+    #[test]
+    fn a_tablet_click_after_a_reset_lands_where_the_tablet_is() {
+        // The kernel drops a report of the position a tablet already has:
+        // after a reset (a new layout, a return), a click at the same
+        // place comes with no motion at all.
+        let mut t = Tracker::new((1024, 768));
+        let _ = feed(
+            &mut t,
+            &TABLET,
+            &[
+                (EventType::ABSOLUTE, ABS_X, 32767),
+                (EventType::ABSOLUTE, ABS_Y, 32767),
+                SYN,
+            ],
+        );
+        t.reset();
+        // What the kernel reports for the device (EVIOCGABS).
+        t.place(&TABLET, 32767, 32767);
+        let out = feed(&mut t, &TABLET, &[(EventType::KEY, BTN_LEFT, 1), SYN]);
+        assert_eq!(
+            out,
+            [
+                Pointer::Moved { x: 1023, y: 767 },
+                Pointer::Button { pressed: true }
+            ]
+        );
     }
 
     #[test]
