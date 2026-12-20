@@ -77,6 +77,9 @@ impl FakeConsole {
         self.state.lock().unwrap().faults.insert(setter, fault);
     }
 
+    fn active_now(&self) -> u16 {
+        self.state.lock().unwrap().active
+    }
     fn set_active(&self, console: u16) {
         self.state.lock().unwrap().active = console;
     }
@@ -1032,6 +1035,14 @@ fn the_owner_thread_follows_the_signals_and_restores_at_exit() {
             reason: LossReason::SwitchedAway
         }
     );
+    // The loss is sent before the release is acknowledged (input closes
+    // first): wait until the owner has released the console, so that the
+    // switch back below comes after it, as on a real console.
+    let released = std::time::Instant::now();
+    while console.active_now() != 2 {
+        assert!(released.elapsed() < wait, "the console was never released");
+        thread::sleep(Duration::from_millis(1));
+    }
     console.set_active(1);
     signal_hook::low_level::raise(libc::SIGUSR2).unwrap();
     assert_eq!(events.recv_timeout(wait).unwrap(), Event::Redraw);
