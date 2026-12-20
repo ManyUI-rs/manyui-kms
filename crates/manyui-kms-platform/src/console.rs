@@ -149,9 +149,10 @@ pub trait KeyboardSet {
     /// Descriptors to poll: devices and the hotplug watch.
     fn fds(&self) -> Vec<BorrowedFd<'_>>;
     /// Reads what is ready. A keyboard plugged in is grabbed and drained
-    /// before any of its events is decoded. A keyboard that fails, cannot
-    /// be grabbed or disappears, dropped events and a lost hotplug watch
-    /// end the generation: `Err(LossReason::Keyboard)`.
+    /// before any of its events is decoded, and ends the generation (a
+    /// change of input device). A keyboard that fails, cannot be grabbed
+    /// or disappears, dropped events and a lost hotplug watch end it too:
+    /// `Err(LossReason::Keyboard)`.
     fn drain(&mut self, emit: &mut dyn FnMut(Key)) -> Result<(), LossReason>;
     /// Forgets modifier and dead-key state.
     fn reset(&mut self);

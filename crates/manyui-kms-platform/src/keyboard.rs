@@ -43,9 +43,13 @@
 //!   watch reports `ATTRIB`), and the generation goes on meanwhile: a node
 //!   it cannot open gives it no key, and K_OFF keeps that device's keys
 //!   from the console beneath. Any input device plugged in passes through
-//!   this window, a mouse or a tablet too (I18N-004: adding one must not
-//!   end the generation). A node that never becomes readable stays out,
-//!   as a keyboard plugged in after the watch was last read does.
+//!   this window, a mouse or a tablet too, which must not end the
+//!   generation. A node that never becomes readable stays out,
+//!   and nothing waits for it.
+//! * A keyboard plugged in, at once or at its `ATTRIB`, is grabbed and then
+//!   ends the generation: it is a change of input device (I18N-004). The
+//!   retake grabs it with the others. A device with no key below `BTN_MISC`
+//!   (a mouse, a tablet) is no keyboard and ends nothing.
 //! * A node that is not an evdev device (`ENOTTY` or `EINVAL` from the
 //!   evdev version query) cannot be a keyboard and is skipped.
 //!
@@ -395,16 +399,23 @@ impl Keyboards {
             }
         }
         let mut seen = HashSet::new();
+        let mut admitted = false;
         for name in names {
             if seen.insert(name.clone()) {
                 let path = self.directory.join(name);
                 match self.admit(&path) {
-                    Ok(_) => {}
+                    Ok(keyboard) => admitted |= keyboard,
                     // Not readable yet: tried again at its ATTRIB.
                     Err(Admission::Open(error)) if not_yet(&error) => {}
                     Err(_) => return Err(LossReason::Keyboard),
                 }
             }
+        }
+        // A keyboard plugged in is a change of input device: the
+        // generation ends, and the retake grabs it with the others
+        // (I18N-004: the keyboard proof is asked again).
+        if admitted {
+            return Err(LossReason::Keyboard);
         }
         Ok(())
     }
