@@ -316,7 +316,7 @@ fn letter_keys() -> impl Iterator<Item = xkb::Keycode> {
 /// letter outside ASCII such as Turkish `ı`, its position's; else nothing.
 fn latin_letter(keycode: xkb::Keycode, sym: Keysym) -> Option<char> {
     match sym.key_char() {
-        Some(c) if !c.is_ascii() => position_letter(keycode),
+        Some(c) if c.is_alphabetic() && !c.is_ascii() => position_letter(keycode),
         _ => ctrl_letter(sym),
     }
 }
