@@ -225,10 +225,7 @@ impl Decoder {
             .and_then(|layout| self.latin.get(layout).copied())
             .unwrap_or(false);
         if active_is_latin {
-            return match sym.key_char() {
-                Some(c) if !c.is_ascii() => position_letter(keycode),
-                _ => None,
-            };
+            return latin_letter(keycode, sym);
         }
         let first_latin = (0..)
             .zip(&self.latin)
@@ -237,8 +234,8 @@ impl Decoder {
             Some(layout) => self
                 .keymap
                 .key_get_syms_by_level(keycode, layout, 0)
-                .iter()
-                .find_map(|&other| ctrl_letter(other)),
+                .first()
+                .and_then(|&other| latin_letter(keycode, other)),
             None => position_letter(keycode),
         }
     }
@@ -313,6 +310,15 @@ fn letter_keys() -> impl Iterator<Item = xkb::Keycode> {
             .take(letters.len())
             .map(|code| xkb::Keycode::new(code + EVDEV_OFFSET))
     })
+}
+
+/// Ctrl's letter for a key of a Latin layout: its own letter, else, for a
+/// letter outside ASCII such as Turkish `ı`, its position's; else nothing.
+fn latin_letter(keycode: xkb::Keycode, sym: Keysym) -> Option<char> {
+    match sym.key_char() {
+        Some(c) if !c.is_ascii() => position_letter(keycode),
+        _ => ctrl_letter(sym),
+    }
 }
 
 /// The letter of a key's position on a US keyboard, for Ctrl only.
@@ -830,6 +836,11 @@ mod tests {
         both.decode(KEY_LEFTCTRL, 1);
         assert_eq!(tap(&mut both, KEY_Q), Some(Key::Ctrl('a')));
         assert_eq!(tap(&mut both, KEY_C), Some(Key::Ctrl('c')));
+        // The Latin layout's letter outside ASCII takes its position, as
+        // when that layout is active.
+        let mut turkish = Decoder::new(&tuple("ru,tr", "")).unwrap();
+        turkish.decode(KEY_LEFTCTRL, 1);
+        assert_eq!(tap(&mut turkish, KEY_I), Some(Key::Ctrl('i')));
     }
 
     #[test]
