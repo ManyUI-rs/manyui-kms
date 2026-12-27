@@ -100,6 +100,9 @@ const SYN_DROPPED: u16 = 3;
 pub struct Decoder {
     keymap: xkb::Keymap,
     state: xkb::State,
+    /// For each layout of the tuple, whether it types Latin letters on the
+    /// letter keys (see [`Decoder::ctrl_letter`]).
+    latin: Vec<bool>,
 }
 
 // SAFETY: libxkbcommon objects are not thread-safe because their reference
@@ -152,7 +155,14 @@ impl Decoder {
             )
         })?;
         let state = xkb::State::new(&keymap);
-        Ok(Self { keymap, state })
+        let latin = (0..keymap.num_layouts())
+            .map(|layout| is_latin(&keymap, layout))
+            .collect();
+        Ok(Self {
+            keymap,
+            state,
+            latin,
+        })
     }
 
     /// Forgets modifiers and latches.
@@ -191,6 +201,48 @@ impl Decoder {
             .mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE)
     }
 
+    /// Ctrl with a letter, on any layout, so that Ctrl+C interrupts on every
+    /// keyboard.
+    ///
+    /// * The active layout's letter comes first: Ctrl+A is the key that
+    ///   types `a`, on an AZERTY keyboard too.
+    /// * On a Latin layout, a key that is no letter gives nothing, except a
+    ///   letter outside ASCII on a letter key, such as Turkish `ı`, which
+    ///   takes the letter of its position on a US keyboard.
+    /// * On a layout that is not Latin (Russian, Greek, Hebrew, Arabic…),
+    ///   the key takes its letter in the tuple's first Latin layout, such as
+    ///   `fr` in `ru,fr`, and else, when the tuple has none, the letter of
+    ///   its position on a US keyboard.
+    ///
+    /// Only Ctrl uses these letters; text is always the active layout's.
+    fn ctrl_letter(&self, keycode: xkb::Keycode, sym: Keysym) -> Option<char> {
+        if let Some(letter) = ctrl_letter(sym) {
+            return Some(letter);
+        }
+        let active = self.state.key_get_layout(keycode);
+        let active_is_latin = usize::try_from(active)
+            .ok()
+            .and_then(|layout| self.latin.get(layout).copied())
+            .unwrap_or(false);
+        if active_is_latin {
+            return match sym.key_char() {
+                Some(c) if !c.is_ascii() => position_letter(keycode),
+                _ => None,
+            };
+        }
+        let first_latin = (0..)
+            .zip(&self.latin)
+            .find_map(|(layout, &latin)| latin.then_some(layout));
+        match first_latin {
+            Some(layout) => self
+                .keymap
+                .key_get_syms_by_level(keycode, layout, 0)
+                .iter()
+                .find_map(|&other| ctrl_letter(other)),
+            None => position_letter(keycode),
+        }
+    }
+
     fn press(&mut self, keycode: xkb::Keycode) -> Option<Key> {
         let sym = self.state.key_get_one_sym(keycode);
         if sym.is_modifier_key() || sym.raw() == 0 {
@@ -200,7 +252,7 @@ impl Decoder {
             return Some(Key::SwitchConsole(console));
         }
         if self.active(xkb::MOD_NAME_CTRL) && !self.active(xkb::MOD_NAME_ALT) {
-            return ctrl_letter(sym).map(Key::Ctrl);
+            return self.ctrl_letter(keycode, sym).map(Key::Ctrl);
         }
         if let Some(named) = named(sym) {
             return Some(named);
@@ -248,6 +300,41 @@ fn is_dead(sym: Keysym) -> bool {
 fn ctrl_letter(sym: Keysym) -> Option<char> {
     let c = sym.key_char()?.to_ascii_lowercase();
     c.is_ascii_lowercase().then_some(c)
+}
+
+/// The letter keys of a US keyboard: the evdev code of each row's first
+/// key, and the row's letters.
+const LETTER_ROWS: [(u32, &[u8]); 3] = [(16, b"qwertyuiop"), (30, b"asdfghjkl"), (44, b"zxcvbnm")];
+
+/// The XKB key codes of the 26 letter keys.
+fn letter_keys() -> impl Iterator<Item = xkb::Keycode> {
+    LETTER_ROWS.iter().flat_map(|&(first, letters)| {
+        (first..)
+            .take(letters.len())
+            .map(|code| xkb::Keycode::new(code + EVDEV_OFFSET))
+    })
+}
+
+/// The letter of a key's position on a US keyboard, for Ctrl only.
+fn position_letter(keycode: xkb::Keycode) -> Option<char> {
+    let code = keycode.raw().checked_sub(EVDEV_OFFSET)?;
+    LETTER_ROWS.iter().find_map(|&(first, letters)| {
+        let index = usize::try_from(code.checked_sub(first)?).ok()?;
+        letters.get(index).map(|&letter| char::from(letter))
+    })
+}
+
+/// Whether a layout types a Latin letter on most of the letter keys.
+fn is_latin(keymap: &xkb::Keymap, layout: xkb::LayoutIndex) -> bool {
+    let letters = letter_keys()
+        .filter(|&key| {
+            keymap
+                .key_get_syms_by_level(key, layout, 0)
+                .iter()
+                .any(|&sym| ctrl_letter(sym).is_some())
+        })
+        .count();
+    2 * letters >= letter_keys().count()
 }
 
 /// `XF86Switch_VT_n`, or Alt with Fn.
@@ -615,6 +702,8 @@ mod tests {
     const KEY_Q: u16 = 16;
     const KEY_E: u16 = 18;
     const KEY_C: u16 = 46;
+    const KEY_I: u16 = 23;
+    const KEY_M: u16 = 50;
     const KEY_ENTER: u16 = 28;
     const KEY_LEFTCTRL: u16 = 29;
     const KEY_LEFTSHIFT: u16 = 42;
@@ -717,6 +806,72 @@ mod tests {
         assert_eq!(tap(&mut us, KEY_F2), Some(Key::SwitchConsole(2)));
         us.decode(KEY_LEFTALT, 0);
         assert_eq!(tap(&mut us, KEY_F2), Some(Key::F(2)));
+    }
+
+    #[test]
+    fn ctrl_c_interrupts_on_a_layout_that_is_not_latin() {
+        for layout in ["ru", "ua", "gr", "il", "ara"] {
+            let mut decoder = Decoder::new(&tuple(layout, "")).unwrap();
+            decoder.decode(KEY_LEFTCTRL, 1);
+            assert_eq!(tap(&mut decoder, KEY_C), Some(Key::Ctrl('c')), "{layout}");
+            assert_eq!(tap(&mut decoder, KEY_Q), Some(Key::Ctrl('q')), "{layout}");
+            assert_eq!(tap(&mut decoder, KEY_F2), None, "{layout}");
+            decoder.decode(KEY_LEFTCTRL, 0);
+        }
+        // Without Ctrl, the layout's own text.
+        let mut ru = Decoder::new(&tuple("ru", "")).unwrap();
+        assert_eq!(tap(&mut ru, KEY_C), Some(Key::Char('с')));
+    }
+
+    #[test]
+    fn ctrl_takes_the_first_latin_layout_of_the_tuple() {
+        // Russian is active; French gives the letter, not the US position.
+        let mut both = Decoder::new(&tuple("ru,fr", "")).unwrap();
+        both.decode(KEY_LEFTCTRL, 1);
+        assert_eq!(tap(&mut both, KEY_Q), Some(Key::Ctrl('a')));
+        assert_eq!(tap(&mut both, KEY_C), Some(Key::Ctrl('c')));
+    }
+
+    #[test]
+    fn a_latin_layout_keeps_its_own_ctrl_letters() {
+        let mut azerty = Decoder::new(&tuple("fr", "")).unwrap();
+        azerty.decode(KEY_LEFTCTRL, 1);
+        assert_eq!(tap(&mut azerty, KEY_Q), Some(Key::Ctrl('a')));
+        // A key that is no letter gives nothing, as before.
+        assert_eq!(tap(&mut azerty, KEY_M), None);
+        assert_eq!(tap(&mut azerty, KEY_APOSTROPHE), None);
+        assert_eq!(tap(&mut azerty, KEY_ENTER), None);
+        // A letter outside ASCII on a letter key takes its position.
+        let mut turkish = Decoder::new(&tuple("tr", "")).unwrap();
+        turkish.decode(KEY_LEFTCTRL, 1);
+        assert_eq!(tap(&mut turkish, KEY_I), Some(Key::Ctrl('i')));
+    }
+
+    #[test]
+    fn layouts_are_latin_or_not() {
+        let latin = |layout: &str| Decoder::new(&tuple(layout, "")).unwrap().latin;
+        assert_eq!(latin("us"), [true]);
+        assert_eq!(latin("fr"), [true]);
+        assert_eq!(latin("tr"), [true]);
+        assert_eq!(latin("ru"), [false]);
+        assert_eq!(latin("il"), [false]);
+        assert_eq!(latin("ru,fr"), [false, true]);
+    }
+
+    #[test]
+    fn position_letters_follow_a_us_keyboard() {
+        let letter = |code: u32| position_letter(xkb::Keycode::new(code + EVDEV_OFFSET));
+        assert_eq!(letter(16), Some('q'));
+        assert_eq!(letter(25), Some('p'));
+        assert_eq!(letter(26), None);
+        assert_eq!(letter(30), Some('a'));
+        assert_eq!(letter(38), Some('l'));
+        assert_eq!(letter(39), None);
+        assert_eq!(letter(46), Some('c'));
+        assert_eq!(letter(50), Some('m'));
+        assert_eq!(letter(51), None);
+        assert_eq!(letter(1), None);
+        assert_eq!(letter_keys().count(), 26);
     }
 
     #[test]
